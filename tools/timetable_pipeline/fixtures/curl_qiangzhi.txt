@@ -1,0 +1,7 @@
+curl 'https://qiangzhi.example.edu.cn/jsxsd/xskb/xskb_list.do' \
+  -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+  -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \
+  -H 'Referer: https://qiangzhi.example.edu.cn/jsxsd/framework/xsMain.jsp' \
+  -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0' \
+  -b 'JSESSIONID=FAKE_QZ_SESSION_FOR_DEMO; route=fake-route' \
+  --data-raw 'xn=2026&xq=1&kzlx=ck'

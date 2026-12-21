@@ -5,10 +5,11 @@ description: 按原 timetable-pipeline CLI 流程获取或导出教务课表，�
 
 # 教务课表抓取
 
-依据本机配置的 timetable-pipeline 项目中 `CONTRACT.md` 的调用契约与
+正式版已内置 timetable-pipeline，默认无需安装或配置路径。不要要求用户到设置中填写程序目录。
+依据所用版本的 `CONTRACT.md` 的调用契约与
 `PROMPTS.md` 的「总控」「导出 HAR」「排错」「结果校验」流程。
 
-1. 首次使用先调用 `timetable_cli_info`，以本机 CLI 的帮助和学校清单为准。学校或学期不明确时用 `ask_user_question` 收集。学校 id 取自清单，演示配置只用于样例。
+1. 首次使用先调用 `timetable_cli_info`，以本机 CLI 的帮助和学校清单为准。bundled 为 true 时使用内置程序，生成文件以工具返回的 output_file 为准。学校或学期不明确时用 `ask_user_question` 收集。学校 id 取自清单，演示配置只用于样例。
 2. 用户已提供文件时按内容选路。还没有文件时，指导用户自行登录教务网站，打开课表页，并通过提问卡填写保存好的本地文件路径。只收文件路径、学校和学期。cURL、Cookie、HAR 内容、账号、密码或验证码不进入对话或提问卡。
    - **已登录会话**。在课表页打开 F12 → Network → 复制课表请求为 cURL (bash)，保存为 `my_curl.txt`。先调用 `timetable_cli_inspect` 核对学校与适配器，再调用 `timetable_cli_run` 的 `fetch`。用户提供的是 Cookie 或 Netscape 会话文件时也走 `inspect` 和 `fetch`，必要时明确指定学校。
    - **HAR**。找不到适配器、抓取失败且用户愿意走离线输入时，指导用户在课表页刷新并保存 HAR（包含响应内容），然后调用 `timetable_cli_run` 的 `extract`。已有 HAR 就直接提取。纯 HTML 课表使用对应适配器。

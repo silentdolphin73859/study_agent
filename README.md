@@ -16,7 +16,7 @@
 
 默认数据目录为 `%LOCALAPPDATA%\StudyAgent`。个人资料、学习状态和配置都写入数据目录。可用 `start.cmd --data-dir "D:\我的学习看板"` 指定独立数据目录。
 
-使用默认 DeepSeek 官方地址时，问答自动复用操作台密钥，保存后立即生效。已有的问答专用配置或数据目录 `.env` 中的 `DEEPSEEK_API_KEY` 优先。操作台自定义端点的密钥不会用于问答。预习等功能仍可从 `.env` 读取密钥，字段见 `.env.example`。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。教务系统课表抓取需要单独安装 timetable-pipeline 并在数据目录的 `.env` 设置 `STUDY_TIMETABLE_PIPELINE`。
+使用默认 DeepSeek 官方地址时，问答自动复用操作台密钥，保存后立即生效。已有的问答专用配置或数据目录 `.env` 中的 `DEEPSEEK_API_KEY` 优先。操作台自定义端点的密钥不会用于问答。预习等功能仍可从 `.env` 读取密钥，字段见 `.env.example`。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。正式版已内置教务课表管线。
 
 ## 先体验一堂示例课
 
@@ -66,3 +66,11 @@ python tools/start_with_seed.py --host 0.0.0.0 --port "$PORT" --no-open
 - 在「设置 → 操作台参数 → 子代理与工具」可分别调整异常页复核和记忆清单的推理强度，默认均为 high。
 
 本地回归检查可运行 `python tools/check_lecture_resume.py` 和 `node tools/check_lecture_runtime.mjs`，无需模型密钥。
+
+## 在操作台录入课表
+
+直接对操作台说「帮我导入本学期课表」。正式版自带 timetable-pipeline 0.2.0，使用内置 Python 即可运行。可提供课表 JSON、带响应的 HAR，或按操作台指引将已登录的教务课表请求保存为本地文件。只提供本机路径、学校、学期及所需日期，不在对话中粘贴账号、密码、Cookie 或请求正文。
+
+操作台先核对课程数、周次和节次，再按你的要求写入「总览 → 课程表」。默认产物保存在用户数据目录的 `timetable/out/` 下。更新看板时请保留数据目录。
+
+如需使用受信任的外部版本，可在数据目录的 `.env` 中设置 `STUDY_TIMETABLE_PIPELINE` 指向包含 `timetable/cli.py` 的项目目录，并重启看板。删除该项或留空即可使用内置版本。

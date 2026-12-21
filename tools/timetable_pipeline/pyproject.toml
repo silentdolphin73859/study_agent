@@ -1,0 +1,20 @@
+﻿[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "timetable-pipeline"
+version = "0.2.0"
+description = "中国高校教务系统课表通用抓取管线（BYOS，仅输出 JSON）"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+timetable = "timetable.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["timetable*"]
+
+[tool.setuptools.package-data]
+timetable = ["schools/*.json"]

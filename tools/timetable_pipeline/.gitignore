@@ -1,0 +1,21 @@
+﻿__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# 运行时产物
+out/
+
+# 用户会话与凭据，绝不入库
+sessions/
+my_curl.txt
+*.curl.txt
+cookies.txt
+*.log
+
+# HAR 可能含 Cookie，默认忽略；仅保留脱敏示例
+*.har
+!fixtures/*.har

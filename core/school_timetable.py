@@ -1,4 +1,4 @@
-"""Local bridge from the dashboard to the timetable-pipeline checkout."""
+"""Bridge to the bundled timetable CLI, with an optional local override."""
 
 import json
 import os
@@ -9,14 +9,33 @@ import sys
 from . import config, timetable
 
 
+def bundled_root():
+    return (config.BUNDLE_ROOT / "tools" / "timetable_pipeline").resolve()
+
+
 def pipeline_root():
     location = os.environ.get("STUDY_TIMETABLE_PIPELINE", "").strip()
-    if not location:
-        raise ValueError("请在学习看板的数据目录 .env 中设置 STUDY_TIMETABLE_PIPELINE。")
-    root = Path(location).expanduser().resolve()
-    if not (root / "timetable" / "cli.py").is_file():
-        raise ValueError("找不到本机课表抓取管线，请检查 timetable-pipeline 所在目录。")
+    root = Path(location).expanduser().resolve() if location else bundled_root()
+    if not all((root / "timetable" / f).is_file() for f in ("__main__.py", "cli.py")):
+        if location:
+            raise ValueError("外部课表目录无效。请检查数据目录 .env 中的 STUDY_TIMETABLE_PIPELINE，或清空此项使用内置管线。")
+        raise ValueError("内置课表程序缺失，请从正式版恢复 tools/timetable_pipeline 目录。")
     return root
+
+
+def output_root(root):
+    # Keep personal exports out of the installation and the distributed source.
+    # External checkouts retain their original output convention.
+    if root == bundled_root():
+        parent = config.ROOT.resolve()
+        folder = parent / "timetable" / "out"
+    else:
+        parent = root
+        folder = root / "out"
+    resolved = folder.resolve()
+    if not resolved.is_relative_to(parent):
+        raise ValueError("课表输出目录无效。")
+    return resolved
 
 
 def prepare(payload):

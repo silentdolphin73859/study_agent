@@ -1,0 +1,40 @@
+{
+  "id": "example_generic",
+  "name": "示例大学（声明式通用配置）",
+  "university": "示例大学",
+  "vendor": "generic",
+  "adapter": "generic",
+  "domains": ["jw.generic.example.edu.cn"],
+  "base_url": "https://jw.generic.example.edu.cn",
+  "timezone": "Asia/Shanghai",
+  "default_weeks": 16,
+  "term_hint": "2026-2027-1（xnm=2026, xqm=3）",
+  "term_starts": {
+    "2026-2027-1": "2026-09-07"
+  },
+  "generic": {
+    "request": {
+      "method": "POST",
+      "path": "/student/timetable",
+      "data": {
+        "xnm": "{xnm}",
+        "xqm": "{xqm}"
+      },
+      "headers": {
+        "Accept": "application/json, text/plain, */*"
+      }
+    },
+    "response": {
+      "records": "data.list",
+      "term_start_path": "data.termStart",
+      "fields": {
+        "course": "courseName",
+        "teacher": "teacherName",
+        "location": "classroom",
+        "weekday": "weekday",
+        "periods": "periods",
+        "weeks": "weeks"
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "code": 0,
+  "msg": "ok",
+  "data": {
+    "termStart": "2026-09-07",
+    "list": [
+      {
+        "courseName": "高等数学",
+        "teacherName": "陈老师",
+        "classroom": "教学楼301",
+        "weekday": "1",
+        "periods": "5-8",
+        "weeks": "1-16周"
+      },
+      {
+        "courseName": "大学英语",
+        "teacherName": "周老师",
+        "classroom": "教学楼302",
+        "weekday": "3",
+        "periods": "5-6",
+        "weeks": "1-16周(单)"
+      },
+      {
+        "courseName": "计算机基础",
+        "teacherName": "赵老师",
+        "classroom": "教学楼401",
+        "weekday": "5",
+        "periods": "3-4",
+        "weeks": "1-16周"
+      }
+    ]
+  }
+}

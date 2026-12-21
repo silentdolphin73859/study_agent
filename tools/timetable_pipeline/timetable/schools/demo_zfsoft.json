@@ -1,0 +1,32 @@
+{
+  "id": "demo_zfsoft",
+  "name": "演示大学（正方新版）",
+  "university": "演示大学",
+  "vendor": "zfsoft_new",
+  "adapter": "zfsoft_new",
+  "domains": ["jw.example.edu.cn"],
+  "base_url": "https://jw.example.edu.cn",
+  "timezone": "Asia/Shanghai",
+  "default_weeks": 16,
+  "term_hint": "2026-2027-1（xnm=2026, xqm=3）",
+  "term_starts": {
+    "2026-2027-1": "2026-09-07"
+  },
+  "holidays": [],
+  "class_times": {
+    "periods": {
+      "1": {"start": "08:00", "end": "08:45"},
+      "2": {"start": "08:55", "end": "09:40"},
+      "3": {"start": "10:00", "end": "10:45"},
+      "4": {"start": "10:55", "end": "11:40"},
+      "5": {"start": "14:00", "end": "14:45"},
+      "6": {"start": "14:55", "end": "15:40"},
+      "7": {"start": "16:00", "end": "16:45"},
+      "8": {"start": "16:55", "end": "17:40"},
+      "9": {"start": "19:00", "end": "19:45"},
+      "10": {"start": "19:55", "end": "20:40"},
+      "11": {"start": "20:50", "end": "21:35"},
+      "12": {"start": "21:45", "end": "22:30"}
+    }
+  }
+}

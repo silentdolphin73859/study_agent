@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import timetable
-from .school_timetable import pipeline_root
+from .school_timetable import bundled_root, output_root, pipeline_root
 
 _ERRORS = {
     "E_AUTH": "登录状态失效，请在教务网页重新登录并保存新的会话文件。",
@@ -24,7 +24,7 @@ _ERRORS = {
 
 
 def _run(root, args, stop):
-    # The configured checkout is the CLI entry point. Do not inherit model keys
+    # Run from the selected CLI directory. Do not inherit model keys
     # or pass input as shell code, arguments are only paths and CLI options.
     environment = {key: value for key, value in os.environ.items()
                    if key.lower() in {"path", "systemroot", "windir", "temp", "tmp", "pathext",
@@ -153,7 +153,7 @@ def invoke(name, args, thread, turn):
         listing = _json_command(root, ["schools"], stop)
         if not listing["ok"]:
             return listing
-        return {"ok": True, "cli_help": help_text, "schools": {
+        return {"ok": True, "bundled": root == bundled_root(), "cli_help": help_text, "schools": {
             key: {field: school.get(field) for field in ("name", "adapter", "term_hint")}
             for key, school in listing["schools"].items()
         }}
@@ -163,7 +163,7 @@ def invoke(name, args, thread, turn):
         if not entry:
             raise ValueError("请使用当前对话里原管线返回的产物编号。")
         artifact = entry["file"].resolve()
-        if not artifact.is_relative_to(root / "out"):
+        if not artifact.is_relative_to(output_root(root)):
             raise ValueError("原课表产物不在管线的 out 目录。")
         raw = artifact.read_bytes()
         stamp = hashlib.sha256(raw).hexdigest()
@@ -206,9 +206,9 @@ def invoke(name, args, thread, turn):
     if not re.fullmatch(r"[\w-]{1,80}", school):
         raise ValueError("学校编号请使用 schools 输出中的 id。")
     ident = secrets.token_hex(8)
-    out_root = (root / "out").resolve()
+    out_root = output_root(root)
     out = (out_root / school).resolve()
-    if not out.is_relative_to(out_root) or not out_root.is_relative_to(root):
+    if not out.is_relative_to(out_root):
         raise ValueError("课表输出目录无效。")
     if (out / "timetable.json").exists() or (out / "timetable.json").is_symlink():
         out = out / ident

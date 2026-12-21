@@ -1,0 +1,8 @@
+curl 'https://jw.example.edu.cn/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151' \
+  -H 'Accept: application/json, text/javascript, */*; q=0.01' \
+  -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  -H 'Referer: https://jw.example.edu.cn/jwglxt/xtgl/index_initMenu.html' \
+  -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0' \
+  -b 'JSESSIONID=FAKE_ZFSOFT_SESSION_FOR_DEMO; route=fake-route' \
+  --data-raw 'xnm=2026&xqm=3&kzlx=ck'
