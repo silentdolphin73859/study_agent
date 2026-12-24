@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 # git archive substitutes this for source ZIPs and the Windows bundle.
 ARCHIVE_SHA = "$Format:%H$"
 REPO = "silentdolphin73859/study_agent"

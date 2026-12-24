@@ -26,7 +26,7 @@ def verify(site):
     def get(path, **kw):
         return json.loads(request("/api/" + path + ("?" + urlencode(kw) if kw else "")))
 
-    assert "学习看板 v1.1.1" in request("/").decode()
+    assert "学习看板 v1.1.2" in request("/").decode()
     info = get("firstrun")
     assert info.get("public_demo") and "credential" not in info
     sample = info["example"]
@@ -39,7 +39,7 @@ def verify(site):
     for i, slide in enumerate(slides, 1):
         query = urlencode(dict(subject=subject, file=slide["file"], version=slide["version"], page=i))
         assert request("/api/study-coach/page?" + query).startswith(b"\x89PNG")
-    print("OK: v1.1.1, example, three slides")
+    print("OK: v1.1.2, example, three slides")
     assert sum(row.get("section_kind") == "terms" for row in sections) == 5
     assert any(row.get("section_kind") == "exam" for row in sections)
     pages = get("study-coach/textbook-pages", subject=subject, doc_id=book, start=1, end=2, numbering="pdf")

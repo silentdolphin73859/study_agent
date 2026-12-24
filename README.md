@@ -1,4 +1,4 @@
-# 学习看板 Study Agent v1.1.1
+# 学习看板 Study Agent v1.1.2
 
 学习看板将本地课件、教材、题库和复习记录放在同一个学习空间。操作台通过 DeepSeek Harness 生成课件精讲、整理题目和考试考点。新用户可以先体验内置示例课，再为自己的资料新建学科。
 
@@ -6,7 +6,7 @@
 
 ## Windows 安装与启动
 
-1. 从 [GitHub Releases](https://github.com/silentdolphin73859/study_agent/releases/latest) 下载 `study_agent-v1.1.1-windows-x64.zip`，解压到自己的文件夹。压缩包内置 Python 3.13.18 和 Node.js 24.9.0，无需另行安装。
+1. 从 [GitHub Releases](https://github.com/silentdolphin73859/study_agent/releases/latest) 下载 `study_agent-v1.1.2-windows-x64.zip`，解压到自己的文件夹。压缩包内置 Python 3.13.18 和 Node.js 24.9.0，无需另行安装。
 2. 双击 `install.cmd`。首次安装会联网下载 Python 依赖、Harness 和本地嵌入模型。
 3. 双击 `start.cmd`，打开 [学习看板](http://127.0.0.1:1037/)。
 4. 点「体验示例课」，跟着使用指南学习。需要生成自己的内容时，在「设置 → 操作台参数」输入自己的 API 密钥。如果使用自定义端点，请同时填写支持 Messages API 的地址和该地址的密钥。
@@ -14,7 +14,7 @@
 
 如果下载的是源码包，先安装 [Python 3.13](https://www.python.org/downloads/)（启用 Python Launcher）和 [Node.js 24.9 或更新版本](https://nodejs.org/en/download)，再运行 `install.cmd`。
 
-维护者可用 `python tools/build_windows_bundle.py study_agent-v1.1.1-windows-x64.zip` 将当前 Git 提交和经过 SHA-256 验证的运行时打包。
+维护者可用 `python tools/build_windows_bundle.py study_agent-v1.1.2-windows-x64.zip` 将当前 Git 提交和经过 SHA-256 验证的运行时打包。
 
 默认数据目录为 `%LOCALAPPDATA%\StudyAgent`。个人资料、学习状态和配置都写入数据目录。可用 `start.cmd --data-dir "D:\我的学习看板"` 指定独立数据目录。
 
@@ -42,6 +42,17 @@
 - 「知识点」显示课件精讲、名词解释和考点，精讲末尾附有便于背诵的重点清单。
 - 「复习」可在所选课件内自测，也可按题型或已有考点练习题库原题。题库会标明原文答案和 AI 拟写的参考答案。
 - 「总览」集中提供分享包入口。可以整科分享，也可以只选原文件、单份资料、一道题、一个知识点或一篇笔记。整科导出时可勾选包含笔记。导入时拖入 ZIP 并查看包内清单。
+
+## 导出到 UniSchedule
+
+1. 进入「总览 → 分享包 → 导出到 UniSchedule」。将课程名改成手机课表中的名称，保留括号和空格。
+2. 按章节、课件、内容、题型或考点筛选，或只看自测错题。勾选后可以切换筛选继续添加，点「仅看已选」核对范围。
+3. 选「完整学习包 ZIP」保留阅读资料、题目和可用图片。兼容题库可选 JSON，文字资料会转为自评卡。含图、缺答案等无法转换的题目请查看预览中的提示。
+4. 点「生成并预览」，核对数量和转换提示，下载文件并自行传到手机。用支持相应格式的 UniSchedule 版本导入。ZIP 保持压缩状态，大文件分包后逐个导入。
+
+导出在本机完成，无需调用模型。临时文件保留约 30 分钟。个人笔记和本次问答默认隐藏，开启显示并勾选后才会导出。自测不附带个人作答和分数。导出前请核对所选资料和页图中的个人信息。
+
+本功能提供离线文件传输，手机应用需另行安装。手机课表与作答记录不会自动同步。部分安卓版本导入纯阅读包需要附带一张回顾卡，建议保留默认选项。知识卡建议使用普通复习模式。
 
 ## Render 部署
 

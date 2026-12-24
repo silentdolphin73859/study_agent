@@ -22,7 +22,8 @@ function shareOverviewMarkup(){
   if (FIRST?.public_demo) return "";
   return `<section class="card ov-panel" id="overview-share" tabindex="-1" aria-labelledby="share-title">
     <div class="ov-panel-head"><h2 id="share-title">分享包</h2>
-      <button class="act" id="share-export" type="button">导出分享包</button></div>
+      <div class="row"><button class="ghost" id="mobile-export" type="button">导出到 UniSchedule</button>
+      <button class="act" id="share-export" type="button">导出分享包</button></div></div>
     <div class="share-drop" id="share-drop"><span>拖放 ZIP 分享包到这里</span>
       <button class="ghost" id="share-pick" type="button">选择 ZIP 文件</button>
       <input type="file" accept=".zip,application/zip" id="share-file" hidden></div>
@@ -33,6 +34,7 @@ function bindShareOverview(subject){
   if (FIRST?.public_demo) return;
   const drop = $('#share-drop');
   const input = $('#share-file');
+  $('#mobile-export').onclick = () => openMobileExport(subject);
   $('#share-export').onclick = () => openShareExport(subject);
   $('#share-pick').onclick = () => input.click();
   const receive = files => {

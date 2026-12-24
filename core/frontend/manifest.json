@@ -30,6 +30,7 @@
     "96_guide.js",
     "97_question_bank.js",
     "98_console.js",
-    "99_share.js"
+    "99_share.js",
+    "99_mobile_export.js"
   ]
 }

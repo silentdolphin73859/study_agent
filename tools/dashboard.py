@@ -7181,6 +7181,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._dispatch_post(u, payload)
 
     def _dispatch_post(self, u, payload):
+            if u.path.startswith("/api/mobile-export/"):
+                from core import mobile_jobs
+                return mobile_jobs.handle(self, u.path, payload, _lock, _conn, _share_target)
             if u.path.startswith("/api/timetable/study-schedule/"):
                 try:
                     return self._json(study_schedule.handle(u.path.removeprefix("/api/timetable/study-schedule/"), payload))

@@ -74,6 +74,7 @@ const GUIDE_STEPS = {
   courseTime:guideStep('overview','#lesson-add','手动增改课程','点“添加课程”填写课程名、教室、星期、节次与周次。已排好的课程可以点色块修改；用学期和周次查看指定日期。',{fallback:'#overview-timetable h2'}),
   plan:guideStep('console','#console-study-plan button','让操作台排自习','点“安排学习时间”，或直接告诉操作台你想排自习。填写学科、频率、时长、周末偏好和休息要求，系统会从课表里找空档。',{fallback:'#console-input'}),
   calendar:guideStep('overview','#overview-timetable [data-start]','在课表检查安排','确认安排后，自习直接出现在课程表上。按日期切周，检查是否冲突；课表变动后可“调整自习”重新安排，也可以移除自习。',{fallback:'#overview-timetable h2'}),
+  mobileExport:guideStep('overview','#mobile-export','带到手机复习','点击“导出到 UniSchedule”，填入手机课表中的课程名。筛选并选择内容，生成预览后下载 ZIP 或 JSON，传到手机导入。个人笔记和问答默认不选。'),
   share:guideStep('overview','#share-export','选择分享范围','点“导出分享包”，可以选整门学科、指定资料或单项内容。只想发一道题或一节知识点时，展开资料并勾选对应条目即可。'),
   package:guideStep('overview','#share-export','核对打包清单','在导出窗口按名称筛选，检查已选资料、子内容和笔记。按需要勾选原文件和已有页图，确认清单后导出 ZIP。',{exportPanel:true}),
   receive:guideStep('overview','#share-drop','接收分享包','先确认目标学科，把 ZIP 拖到这里或选择文件。预览清单，决定合并缺失、跳过已存在或覆盖匹配内容。导入后查看归位、跳过、待归类和失败明细。'),
@@ -96,7 +97,7 @@ const GUIDE_ROUTES = {
   research:['查找与问答','从关键词找到可信的原文依据','search scope chat evidence'],
   notes:['学习笔记','随手记下，再回到来源','note notes source'],
   schedule:['课表与自习','安排课程，让操作台寻找自习空档','importTime courseTime plan calendar'],
-  overview:['总览与分享','查看进度，分享或接收学习成果','overview queue weak share package receive'],
+  overview:['总览与分享','查看进度，分享或接收学习成果','overview queue weak share package receive mobileExport'],
   settings:['个性化设置','调整阅读体验、AI 参数和提示词','appearance size key model agents prompts']
 };
 const guideIds = route=>GUIDE_ROUTES[route][2].split(' ');
