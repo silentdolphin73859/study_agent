@@ -60,6 +60,7 @@ async function openSettings(tab='appearance'){
     <header class="settings-heading">
       <h2 id="settings-title">设置</h2>
       <div class="settings-heading-actions">
+        <button type="button" class="text-btn" data-settings-updates>检查更新</button>
         <button type="button" class="text-btn" data-settings-guide>使用指南</button>
         <button type="button" class="ghost" data-settings-close autofocus>关闭</button>
       </div>
@@ -73,6 +74,9 @@ async function openSettings(tab='appearance'){
       <section id="settings-pane" class="settings-main" aria-label="设置内容"></section>
     </div>`;
   $('[data-settings-close]',settingsBox).onclick=closeSettings;
+  const updatesButton=$('[data-settings-updates]',settingsBox);
+  updatesButton.hidden=Boolean(FIRST?.public_demo);
+  updatesButton.onclick=()=>void checkDashboardUpdate(true);
   $('[data-settings-guide]',settingsBox).onclick=()=>void startUserGuide();
   const menu=$('.settings-menu',settingsBox);
   const mobile=$('#settings-mobile-menu',settingsBox);

@@ -626,6 +626,30 @@ def chat_once(messages: list[dict], model: str = CHAT_MODEL,
             invoke, timeout=kp_build.call_hard_timeout(), kind="chat")
 
 
+class PreviewCredentialError(ChatError):
+    """本地未找到预习凭据，请求尚未发送。"""
+
+
+def _request_key(pipeline, ctx, api_key, api_base):
+    if api_key:
+        return api_key
+    if pipeline == "preview":
+        key = config.preview_api_key(api_base)
+        if not key:
+            raise PreviewCredentialError(
+                "教材预习没有可用密钥。使用默认 DeepSeek 官方接口时，请在「设置 → 操作台参数」"
+                "保存 API 密钥后重试。自定义接口不共享密钥，请单独配置预习密钥。")
+        return key
+    if ctx is not None:
+        # 冻结上下文不得使用最近活动管线的凭据。
+        fallback = ((config._HOOKS.get("orig_load_api_key")
+                     if getattr(load_api_key, "_c0059_wrapped", False) else None)
+                    or load_api_key)
+        return config.pipeline_key(pipeline_context.canonical_credential_ref(
+            str(ctx.credential_ref or ctx.pipeline))) or fallback()
+    return config.pipeline_key(pipeline_context.canonical_credential_ref(pipeline)) or load_api_key()
+
+
 def _chat_once_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
               max_tokens: int = 2048, thinking: bool = False,
               timeout: int = 180, temperature: float = 0.3,
@@ -681,18 +705,8 @@ def _chat_once_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
     adapted = agent_bridge.complete(request)
     if adapted is not None:
         return adapted
-    if ctx is not None:
-        # 绕过按“最近活动管线”选钥匙的旧 hook，只回退原始环境/DSH 凭据。
-        fallback = ((config._HOOKS.get("orig_load_api_key")
-                     if getattr(load_api_key, "_c0059_wrapped", False) else None)
-                    or load_api_key)
-        key = (api_key
-               or config.pipeline_key(pipeline_context.canonical_credential_ref(
-                   str(ctx.credential_ref or ctx.pipeline)))
-               or fallback())
-    else:
-        key = (api_key or config.pipeline_key(
-            pipeline_context.canonical_credential_ref(pipeline)) or load_api_key())
+    request_base = api_base or DEEPSEEK_BASE
+    key = _request_key(pipeline, ctx, api_key, request_base)
     payload = {
         "model": model,
         "messages": messages,
@@ -711,7 +725,7 @@ def _chat_once_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
     else:
         config.apply_token_cap(payload, pipeline)
     req = urllib.request.Request(
-        f"{(api_base or DEEPSEEK_BASE).rstrip('/')}/chat/completions",
+        f"{request_base.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"},
@@ -828,17 +842,7 @@ def _stream_chat_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
                 yield "usage", {}
             yield "done", None
         return
-    if ctx is not None:
-        fallback = ((config._HOOKS.get("orig_load_api_key")
-                     if getattr(load_api_key, "_c0059_wrapped", False) else None)
-                    or load_api_key)
-        key = (api_key
-               or config.pipeline_key(pipeline_context.canonical_credential_ref(
-                   str(ctx.credential_ref or ctx.pipeline)))
-               or fallback())
-    else:
-        key = (api_key or config.pipeline_key(
-            pipeline_context.canonical_credential_ref(pipeline)) or load_api_key())
+    key = _request_key(pipeline, ctx, api_key, stream_base)
     payload = {
         "model": model,
         "messages": messages,

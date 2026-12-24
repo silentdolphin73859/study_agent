@@ -740,6 +740,7 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
                                               model=mdl, max_tokens=cap, thinking=thinking,
                                               temperature=temperature, timeout=timeout,
                                               reasoning_effort=(reasoning_effort if thinking else None),
+                                              api_base=None if ctx else config.value_of("PREVIEW_BASE_URL"),
                                               run_context=ctx),
                         timeout=kp_build.call_hard_timeout(), kind=kind)
         except kp_build.ModelSlotTimeout as e:
@@ -761,6 +762,8 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
                         "cost_cny": 0.0, "raw_chars": 0})
             last_idx = kp_build._append_call(calls, rec, call_no=1)
             log("  ★调用失败（%s 第 %d 次）：%s" % (kind, attempt + 1, last))
+            if isinstance(e, chat.PreviewCredentialError):
+                break
             # P0-B：发送后结果未知 → 只允许一次请求，不自动重试。
             from .pipeline_runtime import state as runtime_state
             if runtime_state.is_unknown_failure(e):

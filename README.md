@@ -1,10 +1,12 @@
-# 学习看板 Study Agent v1.1.0
+# 学习看板 Study Agent v1.1.1
 
 学习看板将本地课件、教材、题库和复习记录放在同一个学习空间。操作台通过 DeepSeek Harness 生成课件精讲、整理题目和考试考点。新用户可以先体验内置示例课，再为自己的资料新建学科。
 
+[查看完整功能清单](FEATURES.md)
+
 ## Windows 安装与启动
 
-1. 从 [GitHub Releases](https://github.com/silencedolphon/study_agent/releases/latest) 下载 `study_agent-v1.1.0-windows-x64.zip`，解压到自己的文件夹。压缩包内置 Python 3.13.18 和 Node.js 24.9.0，无需另行安装。
+1. 从 [GitHub Releases](https://github.com/silentdolphin73859/study_agent/releases/latest) 下载 `study_agent-v1.1.1-windows-x64.zip`，解压到自己的文件夹。压缩包内置 Python 3.13.18 和 Node.js 24.9.0，无需另行安装。
 2. 双击 `install.cmd`。首次安装会联网下载 Python 依赖、Harness 和本地嵌入模型。
 3. 双击 `start.cmd`，打开 [学习看板](http://127.0.0.1:1037/)。
 4. 点「体验示例课」，跟着使用指南学习。需要生成自己的内容时，在「设置 → 操作台参数」输入自己的 API 密钥。如果使用自定义端点，请同时填写支持 Messages API 的地址和该地址的密钥。
@@ -12,11 +14,17 @@
 
 如果下载的是源码包，先安装 [Python 3.13](https://www.python.org/downloads/)（启用 Python Launcher）和 [Node.js 24.9 或更新版本](https://nodejs.org/en/download)，再运行 `install.cmd`。
 
-维护者可用 `python tools/build_windows_bundle.py study_agent-v1.1.0-windows-x64.zip` 将当前 Git 提交和经过 SHA-256 验证的运行时打包。
+维护者可用 `python tools/build_windows_bundle.py study_agent-v1.1.1-windows-x64.zip` 将当前 Git 提交和经过 SHA-256 验证的运行时打包。
 
 默认数据目录为 `%LOCALAPPDATA%\StudyAgent`。个人资料、学习状态和配置都写入数据目录。可用 `start.cmd --data-dir "D:\我的学习看板"` 指定独立数据目录。
 
-使用默认 DeepSeek 官方地址时，问答自动复用操作台密钥，保存后立即生效。已有的问答专用配置或数据目录 `.env` 中的 `DEEPSEEK_API_KEY` 优先。操作台自定义端点的密钥不会用于问答。预习等功能仍可从 `.env` 读取密钥，字段见 `.env.example`。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。正式版已内置教务课表管线。
+使用默认 DeepSeek 官方地址时，问答和教材预习均可复用「设置 → 操作台参数」里的 API 密钥，保存后新请求立即生效。已有的专用配置或数据目录 .env 中的 DEEPSEEK_API_KEY 优先。自定义接口与官方接口不共享操作台密钥。配置密钥前，仍可浏览看板和导入分享包。旧版 Office 格式的自动转换需要本机有支持对应格式的 Office 软件。正式版已内置教务课表管线。
+
+## 更新提醒
+
+本机版启动后在后台检查 GitHub，页面保持打开时每小时检查一次。检测到新正式版时点「前往下载」，仅 main 分支有新改动时点「查看改动」。跳过某次提交后，下一次提交或正式发布仍会提醒。「设置 → 检查更新」可手动检查，也可关闭自动检查，偏好保存在当前浏览器中。
+
+检查只请求公开的 GitHub 版本和提交信息，不附带学习资料、账号或密钥。断网不影响本地学习。看板不会自动安装或覆盖文件。升级前关闭旧程序，使用新目录安装并沿用原数据目录。使用自定义数据目录的用户请继续指定同一目录。
 
 ## 先体验一堂示例课
 

@@ -398,4 +398,7 @@ function shareImportResult(result, retry){
   $('#share-complete').onclick = () => { closeModal(); if (CURRENT === 'overview') void go('overview'); };
 }
 
-loadFirstrun().then(info=>go(info?.example && (info.public_demo || !exampleDismissed()) ? 'overview' : 'assistant'));
+loadFirstrun().then(info=>{
+  if (info && !info.public_demo) scheduleDashboardUpdates();
+  return go(info?.example && (info.public_demo || !exampleDismissed()) ? 'overview' : 'assistant');
+});

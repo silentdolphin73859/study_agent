@@ -615,7 +615,7 @@ _FIELDS: list[dict] = [
              "填成不同值时以**最近一次启动的管线**为准。"},
     {"pipeline": "preview", "key": "PREVIEW_API_KEY", "label": "API 密钥", "type": "secret",
      "default": "", "env": "DEEPSEEK_API_KEY",
-     "hint": "留空 = 跟随凭据链（与其它管线同一把）。只存本机 config.local.json，不会上传。"},
+     "hint": "留空时优先使用 DEEPSEEK_API_KEY，使用默认官方接口时还可复用操作台密钥。"},
     {"pipeline": "preview", "key": "PREVIEW_THINKING", "label": "开启推理", "type": "bool",
      "default": 1,
      "hint": "人拍板要求「思考强度开 high」，所以推理默认**开着**。"
@@ -687,7 +687,7 @@ _FIELDS: list[dict] = [
      "hint": "填写支持 Messages API 的根地址，Harness 会在请求时追加 /v1/messages。"},
     {"pipeline": "console", "key": "CONSOLE_API_KEY", "label": "API 密钥", "type": "secret",
      "default": "",
-     "hint": "默认的 DeepSeek 官方接口可与问答共用此密钥。切换到自定义地址时，请同时填写对应的密钥，问答不会使用该密钥。"},
+     "hint": "使用默认 DeepSeek 官方接口时，问答和教材预习可共用此密钥。使用自定义地址时请填写对应密钥，该密钥仅供操作台使用。"},
     {"pipeline": "console", "key": "CONSOLE_REASONING_EFFORT", "label": "推理强度", "type": "enum",
      "choices": ["auto", "off", "low", "high", "max"], "default": "auto",
      "hint": "自动档让自学教练使用 max，普通操作台使用模型默认档。off 关闭推理。"},
@@ -1188,16 +1188,24 @@ def _with_figure_effort(payload):
 _HOOKS: dict = {"installed": False, "orig_load_api_key": None}
 
 
+def _official_console_key(api_base: str) -> str:
+    """调用方已持有设置锁。按本次实际发送地址校验，避免向自定义服务转发密钥。"""
+    if (api_base.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
+            and _console_destination(_SETTINGS) == CONSOLE_OFFICIAL_BASE_URL):
+        return _console_key()
+    return ""
+
+
 def qa_api_key(api_base: str) -> str:
-    """问答单独配置优先。仅在两个官方接口间复用操作台凭据。"""
     with _SETTINGS_LOCK:
-        key = pipeline_key("chat")
-        if key:
-            return key
-        if (api_base.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
-                and _console_destination(_SETTINGS) == CONSOLE_OFFICIAL_BASE_URL):
-            return _console_key()
-        return ""
+        return pipeline_key("chat") or _official_console_key(api_base)
+
+
+def preview_api_key(api_base: str) -> str:
+    """保留预习专用配置及旧 .env 的优先级，缺省时跟随官方操作台。"""
+    with _SETTINGS_LOCK:
+        return (pipeline_key("preview") or os.environ.get("DEEPSEEK_API_KEY", "").strip()
+                or _official_console_key(api_base))
 
 
 def credential_ready() -> dict:

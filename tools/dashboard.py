@@ -6940,6 +6940,11 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             # ---------------- 设置 ----------------
+            if path == "/api/updates":
+                if self.public_demo or not study_console.browser_request(self):
+                    return self._json_auto({"error": "仅限本机看板检查更新"})
+                from core import updates
+                return self._json_auto(updates.check(manual=qs.get("manual") == "1"))
             if path == "/api/settings":
                 return self._json_auto(api_settings())
             if path == "/api/settings/prompt":

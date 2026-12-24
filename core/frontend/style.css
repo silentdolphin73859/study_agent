@@ -1965,3 +1965,15 @@ button.qb-exam-chip{display:block;max-width:100%;white-space:nowrap;overflow:hid
 }
 @media(max-width:370px){.study-sidebar #guide-btn svg,.study-sidebar #set-btn span:first-child{display:none}.study-sidebar #guide-btn{right:57px}}
 @media(prefers-reduced-motion:no-preference){#guide-hub[open],#guide-card h3{animation:gh-in .16s ease-out}@keyframes gh-in{from{opacity:.45;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}}
+
+/* 更新提示 */
+#study-update{box-sizing:border-box;width:min(410px,calc(100vw - 32px));border:1px solid var(--line);
+  border-radius:16px;background:var(--panel);color:var(--fg);padding:20px;box-shadow:0 10px 35px #18332624}
+#study-update.check-auto{position:fixed;inset:auto 16px 16px auto;margin:0;z-index:60}
+#study-update::backdrop{background:rgba(28,45,37,.36)}
+#study-update h3{font-size:1.19em;margin:12px 0 6px}
+#study-update p{line-height:1.7;margin:0 0 14px}
+#study-update .row{justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+#study-update a.act{color:white;text-decoration:none;background:var(--accent);border-radius:10px;padding:8px 14px}
+#study-update label{display:flex;gap:7px;align-items:center;border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+@media(max-width:620px){.settings-heading-actions{gap:6px;flex-wrap:wrap;justify-content:flex-end}.settings-heading h2{flex-shrink:0}}

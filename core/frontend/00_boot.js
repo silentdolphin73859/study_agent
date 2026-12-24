@@ -68,7 +68,7 @@ async function loadFirstrun(force){
     $('.study-breadcrumb').textContent = '在线示例 · 只读';
     $('#subj').hidden = true;
     $('#subj').insertAdjacentHTML('beforebegin',
-      '<a id="demo-download" class="ghost" href="https://github.com/silencedolphon/study_agent/releases/latest" target="_blank" rel="noopener noreferrer">下载本机版 ↗</a>');
+      '<a id="demo-download" class="ghost" href="https://github.com/silentdolphin73859/study_agent/releases/latest" target="_blank" rel="noopener noreferrer">下载本机版 ↗</a>');
     Object.assign(GUIDE_STEPS.demoEnd, {target:'#demo-download', title:'带走这门示例课',
       text:'下载本机版并解压，双击 start.cmd。示例课已随包附赠。点右上角的学科名可新建自己的学科，上传资料和保存记录。'});
     GUIDE_STEPS.demoTry.text = '选题型或考点，作答后点“核对答案”。在线练习不会保存作答记录。';
