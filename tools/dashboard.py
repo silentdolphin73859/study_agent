@@ -90,7 +90,7 @@ from core import textbook_kp as textbook_kp_mod  # noqa: E402
 from core import textbook_batch as textbook_batch_mod  # noqa: E402
 from core import deck_chapter as deck_chapter_mod  # noqa: E402
 from core import question_bank, question_exam_tags  # noqa: E402
-from core import prompt_settings, starter  # noqa: E402
+from core import prompt_settings, relay, starter  # noqa: E402
 from core import knowledge_links as knowledge_links_mod  # noqa: E402
 from core import knowledge_links_ai as knowledge_links_ai_mod  # noqa: E402
 from core import pipeline_pool as pool_mod  # noqa: E402
@@ -703,6 +703,7 @@ def api_preview_estimate(doc_id, chapter):
         "chapter": str(est.get("chapter") or ""),
         "page_label": str(est.get("page_label") or ""),
         "n_pages": n_pages,
+        "uses_relay": bool(est.get("uses_relay")),
         "calls": int(est.get("est_calls") or est.get("calls") or 1),
         "cost_cny_max": round(float(est.get("est_cost_cny")
                                     or est.get("cost_cny_max") or 0), 6),
@@ -5235,6 +5236,13 @@ def api_chat_status():
         "thinking": bool(config.value_int("CHAT_THINKING", 0)),
         "reasoning_effort": config.CHAT_REASONING_EFFORT,
     }
+    try:
+        profile = relay.active("chat")
+    except relay.RelayError as exc:
+        return dict(out, error=str(exc))
+    if profile:
+        return dict(out, ok=True, key=True, relay=True, base=profile.base, model=profile.model,
+                    thinking=bool(profile.effort), reasoning_effort=profile.effort)
     out["ok"] = out["key"] = bool(config.qa_api_key(out["base"]))
     if not out["ok"]:
         out["error"] = _qa_key_hint(out["base"])
@@ -5327,6 +5335,7 @@ def _builtin_prompt_text(bid):
 def api_settings():
     data = config.settings_payload()
     data['credential'] = config.credential_ready()
+    data['relay'] = relay.public()
     data['prompts'] = _prompt_slots()
     data['prompt_groups'] = prompt_settings.groups()
     data['builtin_prompts'] = []
@@ -5484,6 +5493,8 @@ def api_chat_stream(handler, payload):
             effort = run_ctx.reasoning_effort or None
             if int(run_ctx.max_tokens or 0) > 0:
                 max_tokens = int(run_ctx.max_tokens)
+            elif run_ctx.relay_revision:
+                max_tokens = 0
             elif int(max_tokens or 0) > 0:
                 run_ctx = dataclasses.replace(run_ctx, max_tokens=int(max_tokens))
     except Exception:  # noqa: BLE001 —— 快照失败不阻断问答，回旧路径
@@ -5513,7 +5524,7 @@ def api_chat_stream(handler, payload):
             return
         with _lock:
             conn = _conn()
-            ev = chat_mod.gather_evidence(conn, query, per_kind=per_kind, doc_ids=doc_ids)
+            ev = chat_mod.gather_evidence(conn, query, per_kind=per_kind, doc_ids=doc_ids, run_context=run_ctx)
             coach_refs = {e.chunk_id: study_coach.citation_targets(
                 conn, e.doc_id, e.chunk_id, source_ref=e.source_ref, direct_only=True) for e in ev
             } if study_coach.enabled() else {}
@@ -5537,8 +5548,12 @@ def api_chat_stream(handler, payload):
 
         # 绑定本次请求的目标地址，避免其他管线并发切换全局端点。
         base = run_ctx.api_base if run_ctx is not None else config.CHAT_BASE_URL
-        key = config.qa_api_key(base)
-        if not key:
+        profile = relay.for_request("chat", run_ctx)
+        if profile:
+            base, key = None, None
+        else:
+            key = config.qa_api_key(base)
+        if not key and not profile:
             emit({"type": "error", "message": _qa_key_hint(base)})
             return
         msgs = chat_mod.build_messages(query, ev, history)
@@ -6946,7 +6961,10 @@ class Handler(BaseHTTPRequestHandler):
                 from core import updates
                 return self._json_auto(updates.check(manual=qs.get("manual") == "1"))
             if path == "/api/settings":
-                return self._json_auto(api_settings())
+                data = api_settings()
+                if self.public_demo or not study_console.browser_request(self):
+                    data.pop("relay", None)
+                return self._json_auto(data)
             if path == "/api/settings/prompt":
                 return self._json_auto(api_settings_prompt(
                     unquote(qs.get("name", "")),
@@ -7181,6 +7199,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._dispatch_post(u, payload)
 
     def _dispatch_post(self, u, payload):
+            if u.path.startswith("/api/relay/"):
+                if self.public_demo or not study_console.browser_request(self, post=True):
+                    return self._json({"error": "请从本机设置页管理中转站。"}, 403)
+                try:
+                    result = relay.apply(u.path.removeprefix("/api/relay/"), payload)
+                except relay.RelayError as exc:
+                    return self._json({"error": str(exc)}, 400)
+                except Exception:
+                    return self._json({"error": "中转站操作失败，请核对设置或稍后重试。"}, 500)
+                return self._json(result)
             if u.path.startswith("/api/mobile-export/"):
                 from core import mobile_jobs
                 return mobile_jobs.handle(self, u.path, payload, _lock, _conn, _share_target)

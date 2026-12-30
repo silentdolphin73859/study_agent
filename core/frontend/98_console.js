@@ -18,7 +18,7 @@ const CONSOLE_STATES = {running:'处理中', done:'已回复', failed:'失败', 
   pending:'等待确认', executing:'正在提交', executed:'已执行', rejected:'已取消', expired:'已失效',
   answered:'已回答', skipped:'已跳过'};
 const CONSOLE_PHASES = {startup:'正在启动 DeepSeek Harness…', retrying:'启动超时，正在自动重试…',
-  model:'DeepSeek 正在处理…', saving:'正在核对并保存成果…'};
+  model:'模型正在处理…', saving:'正在核对并保存成果…'};
 
 function consolePost(path, body){
   return api('/api/console/' + path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -106,7 +106,7 @@ async function viewConsole(){
   let thread = sessionStorage.getItem(key) || '';
   let threadRevision = '';
   let restored = !thread;
-  let timer, busy = false, ready = false, pending = false, paintKey = '', turns = [], idleTick = 0;
+  let relayModel = '', timer, busy = false, ready = false, pending = false, paintKey = '', turns = [], idleTick = 0;
   let pollGeneration = 0;
   let desk = false, emptyLibrary = false, attachments = [];
   $('#console-subject', host).textContent = subjCurName();
@@ -126,7 +126,7 @@ async function viewConsole(){
     $('#console-folder',host).disabled = pending || busy;
     const phase = CONSOLE_PHASES[turns.at(-1)?.phase] || CONSOLE_PHASES.model;
     const waiting = busy && turns.at(-1)?.actions.some(action=>action.kind==='question' && action.status==='pending');
-    status.textContent = message ?? (waiting ? '请回答对话中的补充问题' : busy ? phase : ready ? 'DeepSeek Harness' : '正在检查 DeepSeek Harness…');
+    status.textContent = message ?? (waiting ? '请回答对话中的补充问题' : busy ? phase : ready ? (relayModel ? '中转站 · '+relayModel : 'DeepSeek Harness') : '正在检查 DeepSeek Harness…');
   }
   function actionHtml(action, turn){
     if (action.kind === 'question') return consoleQuestionHtml(action,turn);
@@ -149,11 +149,11 @@ async function viewConsole(){
       <article class="console-turn" data-turn-id="${esc(turn.id)}" data-revision="${turn.revision}">
       <div class="console-user">${esc(turn.prompt)}</div>
       <div class="console-reply">
-        <div class="console-reply-head"><strong>${turn.actions.some(a=>a.target==='study_schedule')?'学习助手':'DeepSeek'}</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
+        <div class="console-reply-head"><strong>${turn.actions.some(a=>a.target==='study_schedule')?'学习助手':esc(turn.model||'DeepSeek')}</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
         ${turn.answer ? `<div class="console-reply-text">${consoleMarkdown(turn.answer)}</div>` : ''}
         ${turn.error ? `<p class="console-error">${esc(turn.error)}</p>` : ''}
         ${consoleUsage(turn.usage)}
-        ${turn.thinking?.length ? `<details class="console-trace"><summary>DeepSeek 思考</summary>
+        ${turn.thinking?.length ? `<details class="console-trace"><summary>模型思考</summary>
           ${turn.thinking.map(block=>`<details><summary>${esc(block.role)}</summary><p class="console-thinking">${esc(block.text)}</p></details>`).join('')}</details>` : ''}
         ${turn.activities.length ? `<details class="console-trace" ${turn.status === 'running' ? 'open' : ''}>
           <summary>任务思路与操作 · ${turn.activities.length}</summary><ul>${turn.activities.map(line => `<li>${esc(line)}</li>`).join('')}</ul>
@@ -214,6 +214,7 @@ async function viewConsole(){
       const data = await api('/api/console/state?' + query({thread:requested,since:threadRevision}));
       if (!current() || requested !== thread || generation !== pollGeneration) return;
       ready = data.ready;
+      relayModel = data.relay_model || '';
       if (thread && !data.thread){
         thread = '';
         sessionStorage.removeItem(key);

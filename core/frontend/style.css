@@ -2002,3 +2002,34 @@ button.qb-exam-chip{display:block;max-width:100%;white-space:nowrap;overflow:hid
 #uni .uni-file button{flex:none}
 #uni [hidden]{display:none!important}
 @media(max-width:720px){#uni .uni-settings{grid-template-columns:1fr}#uni .uni-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* 中转站连接与诊断 */
+.relay-heading,.relay-link,.relay-model-line,.relay-check,.relay-scopes{
+  display:flex;align-items:center;gap:12px;min-width:0}
+.relay-heading{flex-wrap:wrap;margin-bottom:6px}
+.settings-main .relay-heading h3{margin:0}
+.relay-state{padding:2px 10px;border-radius:16px;border:1px solid var(--line);
+  background:var(--panel2);color:var(--dim);font-size:12px}
+.relay-state.on,.relay-result{color:var(--accent);background:#edf5ef}
+.relay-link,.relay-desc{margin-bottom:18px;overflow-wrap:anywhere}
+.relay-link{justify-content:space-between;padding:9px 13px;border-radius:9px;
+  background:var(--panel2);font-size:13px}
+.relay-link button,.relay-model-line button,.relay-check button{flex:none;white-space:nowrap}
+.relay-wide{grid-column:1/-1}
+.relay-form [hidden]{display:none}
+.relay-scopes{gap:9px 20px;flex-wrap:wrap;margin:0 0 10px}
+.relay-scopes label,.relay-form .settings-field label:has(input){display:inline-flex;align-items:center;gap:6px;font-size:14px}
+.relay-form input[type=checkbox]{margin:0;accent-color:var(--accent)}
+.relay-check{margin-top:14px}
+.relay-result{border-radius:8px;margin-top:12px;padding:10px 14px;
+  line-height:1.6;font-size:13px;overflow-wrap:anywhere}
+.relay-result.limited{color:#765012;background:#fcf3dd}
+.relay-form .relay-clear{color:var(--bad)}
+.relay-form .settings-actions{z-index:1}
+.relay-form .settings-actions .settings-status{flex:1 1 175px}
+@media(max-width:650px){
+  .relay-form .settings-fields{grid-template-columns:minmax(0,1fr)}
+  .relay-check,.relay-link{flex-wrap:wrap}
+  .relay-model-line{gap:6px}
+  .relay-form .settings-actions{gap:5px 10px}
+}

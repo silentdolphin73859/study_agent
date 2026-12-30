@@ -61,7 +61,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import config, prompt_settings
+from . import config, prompt_settings, relay
 from . import db as db_mod
 from . import kp_build
 from .pipeline_runtime import context as runtime_context
@@ -109,16 +109,19 @@ def _cfg_int(key: str, default: int) -> int:
 
 def model_name() -> str:
     """这条管线自己的模型名（设置中心「AI 预习总结 · 模型名」，默认 deepseek-flash）。"""
-    return _cfg_str("PREVIEW_MODEL", "deepseek-flash")
+    profile = relay.active("preview")
+    return profile.model if profile else _cfg_str("PREVIEW_MODEL", "deepseek-flash")
 
 
 def thinking_on() -> bool:
-    return bool(_cfg_int("PREVIEW_THINKING", 1))
+    profile = relay.active("preview")
+    return bool(profile.effort) if profile else bool(_cfg_int("PREVIEW_THINKING", 1))
 
 
 def effort() -> str:
     """推理强度：默认 **high**（人拍板要求；不是知识点那条的 max）。"""
-    return _cfg_str("PREVIEW_REASONING_EFFORT", "high")
+    profile = relay.active("preview")
+    return profile.effort if profile else _cfg_str("PREVIEW_REASONING_EFFORT", "high")
 
 
 def max_tokens() -> int:
@@ -128,7 +131,8 @@ def max_tokens() -> int:
     思考链+正文吃满，正文 JSON 在第184行被截断；''_preview_call'' 虽会自动
     加倍重试，但首发就截断会白花一次钱、也更容易撞上网络异常。
     """
-    return max(1024, _cfg_int("PREVIEW_MAX_TOKENS", 32768))
+    profile = relay.active("preview")
+    return profile.output if profile else max(1024, _cfg_int("PREVIEW_MAX_TOKENS", 32768))
 
 
 def model_slot_wait_timeout() -> float:
@@ -721,6 +725,7 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
         mdl = str(model or model_name())
         thinking = bool(thinking)
         cap = max(1024, int(max_tokens))
+    using_relay = bool(ctx.relay_revision if ctx is not None else relay.active("preview"))
     last, last_idx = "", -1
     for attempt in range(int(retry) + 1):
         t0 = time.perf_counter()
@@ -728,6 +733,7 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
                "model": mdl, "max_tokens": int(cap),
                "thinking": bool(thinking),
                "reasoning_effort": (str(reasoning_effort) if thinking else ""),
+               "uses_relay": using_relay, "cost_unknown": using_relay,
                "chars_in": len(sys_p) + len(user_p),
                "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         try:
@@ -762,7 +768,7 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
                         "cost_cny": 0.0, "raw_chars": 0})
             last_idx = kp_build._append_call(calls, rec, call_no=1)
             log("  ★调用失败（%s 第 %d 次）：%s" % (kind, attempt + 1, last))
-            if isinstance(e, chat.PreviewCredentialError):
+            if isinstance(e, (chat.PreviewCredentialError, relay.RelayError)):
                 break
             # P0-B：发送后结果未知 → 只允许一次请求，不自动重试。
             from .pipeline_runtime import state as runtime_state
@@ -781,7 +787,7 @@ def _preview_call(calls: list, kind: str, sys_p: str, user_p: str, *, max_tokens
                  "tokens_out": int(u.get("completion_tokens") or 0),
                  "total_tokens": int(u.get("total_tokens") or 0),
                  "reasoning_tokens": kp_build._reasoning_tokens(u),
-                 "cost_cny": kp_build.cost_of(u)}
+                 "cost_cny": 0.0 if using_relay else kp_build.cost_of(u)}
         raw = r["content"] or ""
         parsed = kp_build.parse_json(raw)
         err = str(parsed.get("_parse_error") or "")
@@ -1089,6 +1095,7 @@ def estimate_preview(doc_id: int, chapter, *, prompt_path=None, out_path=None,
     same = (str(pmeta.get("preview_version") or "") == PREVIEW_VERSION
             and int(pmeta.get("chapter_no") or 0) == no)
     cur_sha = hashlib.sha256((material + "\n" + outline).encode("utf-8")).hexdigest()
+    using_relay = bool(relay.active("preview"))
     fresh = bool(same and str((pmeta.get("inputs") or {}).get("material_sha256") or "")
                  == cur_sha and str(pmeta.get("prompt_sha256") or "") == prompt["sha256"]
                  and str(pmeta.get("status") or "") == "done")
@@ -1121,10 +1128,11 @@ def estimate_preview(doc_id: int, chapter, *, prompt_path=None, out_path=None,
         "model": model_name(), "thinking": thinking_on(), "reasoning_effort": effort(),
         "max_tokens": max_tokens(),
         "enabled": enabled(),
+        "uses_relay": using_relay,
         "est_calls": 1,
         "est_calls_breakdown": {"chapter_summary": 1, "sections_regex": 0},
-        "est_tokens_in": est_in, "est_tokens_out": est_out, "est_cost_cny": est_cost,
-        "est_rule": ("整章 **1 次**调用（不切段、不并发；小节细分是同一份输入里的事，"
+        "est_tokens_in": est_in, "est_tokens_out": est_out, "est_cost_cny": None if using_relay else est_cost,
+        "est_rule": "整章预习调用一次，费用按中转站实际用量结算。" if using_relay else ("整章 **1 次**调用（不切段、不并发；小节细分是同一份输入里的事，"
                      "不额外调用）；成本上界按 (输入 %d 字符 / %.1f 字符每 token) 与"
                      "思考链 ≈ 输入 %s 倍 + 1200 正文估；真实花费见产物 meta.cost_cny"
                      % (user_len, kp_build.CHARS_PER_TOKEN, kp_build.REASON_RATIO)),
@@ -1669,6 +1677,8 @@ def _v2_meta(doc_id, info, est, prompt, calls, *, started, status, err, inv,
         "n_blocks": int(est.get("n_blocks") or 0),
         "chapter_source": info.get("source") or "",
         "status": status, "error": err,
+        "uses_relay": bool(ctx.relay_revision if ctx else est.get("uses_relay")),
+        "cost_unknown": any(c.get("cost_unknown") for c in calls),
         "model": meta_model, "thinking": meta_think,
         "reasoning_effort": meta_effort, "max_tokens": meta_cap,
         "prompt_path": prompt.get("path") or "",

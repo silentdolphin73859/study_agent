@@ -460,6 +460,8 @@ async function refreshChatAvailability(){
   ta.disabled = !st.ok;
   btn.disabled = !st.ok || CHAT.busy;
   warning.hidden = !!st.ok;
+  const relayLabel=$('#chat-relay-model');
+  if(relayLabel) relayLabel.textContent=st.relay ? ' · 中转站 '+st.model : '';
   warning.querySelector('span').textContent = st.ok ? '' : '问答暂不可用：' + (st.error || '请检查模型设置');
 }
 let chatStatusRequest = 0;
@@ -485,7 +487,7 @@ async function viewAssistant(){
 
   $('#view').innerHTML = `
     <div class="card">
-      <h2>问答 <span class="small muted">基于你的资料，回答附出处</span></h2>
+      <h2>问答 <span class="small muted">基于你的资料，回答附出处<span id="chat-relay-model"></span></span></h2>
       <div id="chat-key-warning" class="sub" style="color:var(--bad);margin-top:8px" hidden>
         <span></span>
         <button class="ghost" onclick="openSettings('console')">打开设置</button>

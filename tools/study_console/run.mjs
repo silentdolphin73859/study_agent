@@ -1,3 +1,4 @@
+import {relayPatches} from './relay.mjs';
 import {watchUsage} from './usage.mjs';
 
 import { createInterface } from 'node:readline';
@@ -52,7 +53,7 @@ const line = await new Promise((resolve, reject) => {
   input.on('close', () => first ? reject(new Error('No input')) : interruption.abort());
 });
 const {
-  prompt, model, desk, reviewSelftest, reasoningEffort, maxTokens,
+  prompt, model, desk, reviewSelftest, relay, reasoningEffort, maxTokens,
   contextWindow, compactionHeadroom, compactionThreshold, maxParallelTools,
   maxWorkers, workerModel, workerEffort, reviewEffort, summaryEffort, toolTimeoutMs, streamIdleTimeoutMs, startupBudgetMs, modelBudgetMs,
 } = JSON.parse(line);
@@ -63,14 +64,15 @@ const connection = {
   defaultContextWindow: contextWindow,
   streamIdleTimeoutMs,
 };
-if (contextWindow !== 1_048_576) {
+if (!relay && contextWindow !== 1_048_576) {
   // Named models carry their own window, which takes precedence over the profile default.
   const {resolveAdapterOptions} = await import(pathToFileURL(resolve(runtime, 'node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js')));
   connection.models = resolveAdapterOptions({}).models.map(entry => ({...entry, contextWindow}));
 }
 const runtimePatch = resolve(home, 'study-runtime.patch.yml');
 await writeFile(runtimePatch, JSON.stringify([
-  {id: 'llm-deepseek', config: connection},
+  ...(relay ? relayPatches(relay, {...connection,model,workerModel,contextWindow,maxTokens,reasoningEffort})
+             : [{id: 'llm-deepseek', config: connection}]),
   {id: 'compaction-basic', config: {headroomTokens: compactionHeadroom, thresholdRatio: compactionThreshold}},
   {id: 'agent-loop', config: {maxParallelToolCalls: maxParallelTools, agents: []}},
 ]));
@@ -96,6 +98,7 @@ const noMcpDeadline = new URL('mcp_unlimited.mjs', import.meta.url).href;
 const env = {
   ...process.env,
   STUDY_DSH_RUNTIME: runtime,
+  ...(relay ? {STUDY_RELAY_PROTOCOL:relay.protocol, STUDY_RELAY_LIMIT:String(maxTokens || 0)} : {}),
   STUDY_CONSOLE_MAX_SUBAGENTS: String(maxWorkers),
   STUDY_CONSOLE_SUBAGENT_MODEL: workerModel,
   STUDY_CONSOLE_SUBAGENT_EFFORT: workerEffort ?? '',
@@ -123,8 +126,8 @@ const stopUsage = desk ? watchUsage(home,usage=>write({event:'usage',usage})) : 
 const result = await runTurn({
   createHarness: initializeTimeoutMs => new DeepSeekHarness({
     profile: 'sdk-minimal', processCwd: home, cwd: home, dshHome: home,
-    patches, provider: 'deepseek-official', model, initializeTimeoutMs,
-    reasoningEffort: reasoningEffort ?? undefined, maxTokens, env,
+    patches, provider: relay ? 'study-relay' : 'deepseek-official', model, initializeTimeoutMs,
+    reasoningEffort: reasoningEffort ?? undefined, maxTokens: maxTokens || undefined, env,
     onUserQuestion: reviewSelftest ? async()=>({cancelled:true}) : onUserQuestion,
   }),
   prompt,

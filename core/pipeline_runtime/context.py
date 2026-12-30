@@ -177,6 +177,7 @@ class RunContext:
     schema_version: str = ""
     credential_ref: str = ""
     doc_id: int = 0
+    relay_revision: str = ""
 
     def public_dict(self) -> dict:
         """可安全落日志/报告的字段（**没有密钥**）。"""
@@ -229,7 +230,14 @@ def make_context(pipeline: str, subject=None, doc_id: int = 0) -> RunContext:
         cap = 0
     max_tokens = cap if cap > 0 else 0
 
+    from .. import relay
+    profile = relay.active(pipeline)
+    if profile:
+        model, api_base = profile.model, profile.base
+        thinking, effort, max_tokens = bool(profile.effort), profile.effort, profile.output
+
     return RunContext(
+        relay_revision=profile.revision if profile else "",
         run_id="%s-%s-%s" % (pipeline, time.strftime("%Y%m%dT%H%M%S"),
                              uuid.uuid4().hex[:8]),
         pipeline=pipeline,

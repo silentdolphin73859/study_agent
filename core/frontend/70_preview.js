@@ -76,7 +76,9 @@ async function textbookBatchPlan(){
       calls += Number(estimate.calls || 0);
       cost += Number(estimate.cost_cny_max || 0);
     }
-    const msg = `共 ${chapters.length} 章，预计调用 ${calls} 次，预估 ¥${cost.toFixed(4)}。已有完整结果会复用，费用按实际用量结算。`;
+    const estimateText = plan.items.some(item=>item.estimate?.uses_relay)
+      ? '费用按中转站实际用量结算' : '预估 ¥'+cost.toFixed(4)+'，费用按实际用量结算';
+    const msg = `共 ${chapters.length} 章，预计调用 ${calls} 次，${estimateText}。已有完整结果会复用。`;
     closeModal();
     if (!await confirmBox('确认批量处理？', msg)) return;
     const started = await api('/api/textbook-batch/start', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -542,7 +544,7 @@ async function pvStart(chNo, force){
     const calls = reusePreview ? 0 : Number(est.calls ?? est.est_calls ?? 1);
     const cost = reusePreview ? 0 : Number(est.cost_cny_max != null ? est.cost_cny_max : (est.est_cost_cny || 0));
     const pages = Number(est.n_pages || est.pages || 0);
-    const costTxt = reusePreview ? '¥0（复用已有预习）' : (cost > 0 ? ('约 ¥' + cost.toFixed(4)) : '无法估算（按实际计）');
+    const costTxt = reusePreview ? '¥0（复用已有预习）' : est.uses_relay ? '按中转站实际用量结算' : (cost > 0 ? ('约 ¥' + cost.toFixed(4)) : '无法估算（按实际计）');
     const lines = [
       '预计 ' + calls + ' 次调用｜成本上界 ' + costTxt + '｜章 ' + (pages ? (pages + ' 页') : '若干页'),
       '模型：' + (est.model || '默认配置') + (est.page_label ? '｜' + est.page_label : ''),

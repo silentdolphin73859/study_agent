@@ -1210,7 +1210,12 @@ def preview_api_key(api_base: str) -> str:
 
 def credential_ready() -> dict:
     """首次运行提示和设置页使用与问答请求相同的判断，不暴露密钥。"""
-    return {"ok": bool(qa_api_key(value_of("CHAT_BASE_URL"))), "tail": ""}
+    from . import relay
+    try:
+        available = bool(relay.active("chat") or qa_api_key(value_of("CHAT_BASE_URL")))
+    except relay.RelayError:
+        available = False
+    return {"ok": available, "tail": ""}
 
 
 def install_hooks() -> dict:

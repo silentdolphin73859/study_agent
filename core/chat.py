@@ -245,13 +245,18 @@ EXPAND_PROMPT = """你是检索助手。用户会用口语提问，而资料（�
 {"terms": ["..."], "queries": ["..."]}"""
 
 
-def expand_query(query: str) -> dict:
+def expand_query(query: str, *, run_context=None) -> dict:
     """用模型把口语问题转成检索线索。失败时降级为不扩展，不影响主流程。"""
     try:
         msgs = [{"role": "system", "content": prompt_settings.get("chat_expand", EXPAND_PROMPT)},
                 {"role": "user", "content": query}]
+        # Keep the same destination for query expansion and the answer.
+        if run_context is not None:
+            from dataclasses import replace
+            run_context = replace(run_context, thinking=False, reasoning_effort="",
+                                  max_tokens=min(400, run_context.max_tokens or 400))
         r = chat_once(msgs, max_tokens=400, thinking=False, timeout=60,
-                      temperature=0.0)
+                      temperature=0.0, run_context=run_context)
         txt = (r.get("content") or "").strip()
         m = re.search(r"\{.*\}", txt, re.S)
         if not m:
@@ -277,7 +282,7 @@ def _take_hits(picked: list, seen: set, hits) -> None:
 def gather_evidence(conn, query: str, per_kind: int = DEFAULT_PER_KIND,
                     split_kinds: bool = True,
                     doc_ids: list[int] | None = None,
-                    expand: bool = True) -> list[Evidence]:
+                    expand: bool = True, run_context=None) -> list[Evidence]:
     """检索并组织证据。
 
     做三件事来对抗"口语提问 vs 术语原文"的语义鸿沟：
@@ -309,7 +314,7 @@ def gather_evidence(conn, query: str, per_kind: int = DEFAULT_PER_KIND,
     import concurrent.futures as _cf
     tips: dict = {"terms": [], "queries": []}
     pool = _cf.ThreadPoolExecutor(max_workers=1) if expand else None
-    fut = pool.submit(expand_query, query) if pool else None
+    fut = pool.submit(expand_query, query, run_context=run_context) if pool else None
 
     def search(query_text: str, k: int, mode: str = "hybrid",
                ids: list[int] | None = None):
@@ -705,6 +710,11 @@ def _chat_once_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
     adapted = agent_bridge.complete(request)
     if adapted is not None:
         return adapted
+    from . import relay, relay_http
+    profile = relay.for_request(pipeline, ctx) if ctx is not None or (
+        not api_key and (pipeline == "preview" or not api_base)) else None
+    if profile:
+        return relay_http.complete(profile, messages, timeout, cap=effective_max if ctx else 0)
     request_base = api_base or DEEPSEEK_BASE
     key = _request_key(pipeline, ctx, api_key, request_base)
     payload = {
@@ -841,6 +851,12 @@ def _stream_chat_unthrottled(messages: list[dict], model: str = CHAT_MODEL,
             if not saw_usage:
                 yield "usage", {}
             yield "done", None
+        return
+    from . import relay, relay_http
+    profile = relay.for_request(pipeline, ctx) if ctx is not None or (
+        not api_key and (pipeline == "preview" or not api_base)) else None
+    if profile:
+        yield from relay_http.stream(profile, messages, timeout, cap=effective_max if ctx else 0)
         return
     key = _request_key(pipeline, ctx, api_key, stream_base)
     payload = {

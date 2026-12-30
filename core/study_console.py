@@ -20,7 +20,7 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 
-from core import chat, config, db, prompt_settings, study_coach, timetable_cli
+from core import chat, config, db, prompt_settings, relay, study_coach, timetable_cli
 from core import console_capabilities as catalog
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +130,9 @@ def console_instructions(max_workers=config.CONSOLE_DEFAULT_MAX_SUBAGENTS):
 
 
 def runtime_key():
+    profile = relay.active("console")
+    if profile:
+        return profile.key
     key = config.value_of("CONSOLE_API_KEY")
     if key:
         return key
@@ -150,6 +153,10 @@ def runtime_ready():
         return "本机还没有安装 DeepSeek Harness 运行时。"
     with config._SETTINGS_LOCK:
         try:
+            if relay.active("console"):
+                if not (RUNTIME / "node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js").is_file():
+                    return "缺少中转站适配器，请重新运行 install.cmd。"
+                return ""
             endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
         except ValueError as exc:
             return str(exc)
@@ -174,7 +181,7 @@ def _runtime_options(*, desk, coach):
     headroom = min(65_536, context // 8)
     max_tokens = min(max_tokens, context - headroom - max(32_768, context // 4))
     worker_effort = value("CONSOLE_SUBAGENT_REASONING_EFFORT")
-    return {
+    options = {
         "model": value("CONSOLE_MODEL"),
         "reasoningEffort": effort,
         "maxTokens": max_tokens,
@@ -192,6 +199,17 @@ def _runtime_options(*, desk, coach):
         "toolTimeoutMs": value("CONSOLE_TOOL_TIMEOUT_SECONDS") * 1000,
         "streamIdleTimeoutMs": value("CONSOLE_STREAM_IDLE_TIMEOUT_SECONDS") * 1000,
     }
+    profile = relay.active("console")
+    if profile:
+        options.update(
+            relay={"protocol": profile.protocol, "images": profile.images,
+                   "completionTokens": profile.completion_tokens},
+            model=profile.model, workerModel=profile.worker,
+            contextWindow=profile.context, compactionHeadroom=min(profile.context // 8, 65536),
+            maxTokens=profile.output, reasoningEffort=profile.effort or None,
+            workerEffort=profile.effort or None, reviewEffort="inherit", summaryEffort="inherit",
+        )
+    return options
 
 
 def browser_request(handler, *, post=False):
@@ -335,9 +353,9 @@ class Console:
         revision = "|".join(f"{t['id']}:{t.get('revision', 0)}" for t in thread["turns"])
         if since == revision:
             return {"thread": thread["id"], "revision": revision, "unchanged": True}
-        fields = ("id", "prompt", "status", "phase", "answer", "error", "activities", "thinking", "usage")
+        fields = ("id", "prompt", "model", "status", "phase", "answer", "error", "activities", "thinking", "usage")
         return {"thread": thread["id"], "revision": revision, "turns": [
-            {**{key: deepcopy(turn.get(key, [])) for key in fields},
+            {**{key: deepcopy(turn.get(key, "" if key == "model" else [])) for key in fields},
              "revision": turn.get("revision", 0),
              "actions": [{k: ("expired" if k == "status" and v == "pending" and turn.get("desk")
                                and proposal["kind"] == "confirm" else v)
@@ -348,8 +366,9 @@ class Console:
 
     def state(self, subject, thread_id, since=None):
         reason = runtime_ready()
+        profile = relay.active("console") if not reason else None
         with self.lock:
-            return {"ready": not reason, "reason": reason, **self._snapshot(self._thread(subject, thread_id), since)}
+            return {"ready": not reason, "reason": reason, "relay_model": profile.model if profile else "", **self._snapshot(self._thread(subject, thread_id), since)}
 
     def start(self, subject, values, url, *, coach=None, save_coach=None, ingest_textbook=None, document_versions=None,
               fail_coach=None):
@@ -364,7 +383,8 @@ class Console:
                 reason = runtime_ready()
                 if reason:
                     raise ValueError(reason)
-                endpoint = config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
+                profile = relay.active("console")
+                endpoint = profile.console_base if profile else config.console_base_url(config.value_of("CONSOLE_BASE_URL"))
                 if not key:
                     raise ValueError("请在设置的「操作台」中配置 DeepSeek API 密钥。")
                 options = _runtime_options(desk=desk, coach=coach)
@@ -392,6 +412,7 @@ class Console:
                 turn.update(status="done",phase="",token="",answer="选好学科和学习节奏后，我会自动找出课表里的空档。预览确认后，自习会直接写入总览的课程表。")
                 thread["turns"] = [*thread["turns"][-19:], turn]
                 return self._snapshot(thread)
+            turn["model"] = options["model"] if options.get("relay") else ""
             if coach:
                 turn["coach"] = coach
                 if getattr(coach, "purpose", None) == "review_selftest":
@@ -437,7 +458,8 @@ class Console:
             allowed_env = {"path", "systemroot", "windir", "temp", "tmp", "pathext", "comspec",
                            "node_extra_ca_certs", "http_proxy", "https_proxy", "no_proxy"}
             env = {k: v for k, v in os.environ.items() if k.lower() in allowed_env}
-            env.update(DEEPSEEK_API_KEY=key, STUDY_CONSOLE_BASE_URL=endpoint, STUDY_CONSOLE_MCP_URL=url,
+            env["STUDY_RELAY_KEY" if options.get("relay") else "DEEPSEEK_API_KEY"] = key
+            env.update(STUDY_CONSOLE_BASE_URL=endpoint, STUDY_CONSOLE_MCP_URL=url,
                        STUDY_CONSOLE_MCP_TOKEN=turn["token"],
                        DSH_SYSTEM_PROMPT=coach.prompt() if coach else console_instructions(options["maxWorkers"]),
                        DSH_TELEMETRY_DISABLED="1")

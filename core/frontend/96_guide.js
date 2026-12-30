@@ -17,7 +17,8 @@ const GUIDE_STEPS = {
   demoNote:guideStep('notes','#nt-groups .nt-kp[open] [data-note] | #nt-groups .nt-kp | #nt-groups .nt-grp','把易错点留给下次','打开“为什么少走一步”这篇示例笔记。以后读精讲时，点“记入笔记”就能在对应知识点下记下自己的理解。',{fallback:'#nt-q',reveal:'#nt-groups .nt-kp'}),
   demoEnd:guideStep('home','#subj-btn','开始自己的第一门课','点右上角的学科名，新建一个空白学科，让自己的资料和示例分开。再从使用指南的“快速上手”开始，按步骤配置和添加教材。'),
   subject:guideStep('home','#subj-btn','选好学科','点右上角的学科名，新建、重命名或切换学科。教材、讲义和题库按学科分开，先确认这里显示的是你要学的那一门。'),
-  key:guideStep('settings','#setting-CONSOLE_API_KEY','连接 AI','在操作台参数中填写 API 密钥，核对服务地址和模型，再点下方“保存参数”。已经配好可直接下一步。本地搜索和阅读不需要密钥。',{tab:'console'}),
+  key:guideStep('settings','#setting-CONSOLE_API_KEY','连接 AI','使用官方服务时，在操作台参数里填写密钥并保存。使用第三方服务时，点“API 中转站”单独配置。已配好可直接下一步。',{tab:'console'}),
+  relay:guideStep('settings','#relay-base','接入 API 中转站','填写中转站的地址和密钥，获取模型或填写模型 ID。选“自动检测”，点“测试连接”。确认流式输出和工具调用均可用后，勾选使用范围并保存。',{tab:'relay'}),
   text:guideStep('docs','#dz','上传教材','分类已选“教材”。把教材文件拖进框里，或点“选择文件”。等上传完成，再到文件列表把教材按章入库。',{folder:'教材'}),
   chapters:guideStep('docs','[data-coach-book][data-force="false"] | [data-coach-book]','按章入库','在对应教材行点“按章入库”。等入库完成，到教材预习检查目录。若按钮显示“重新按章入库”，已经处理过，不必重复点击。',{fallback:'#raw-delete-all | #dz',need:'请先在本机文件列表中添加教材。',link:'text'}),
   slides:guideStep('docs','#dz','添加课件','把 PPT、PPTX 或 PDF 拖进“课件”文件夹。文件名里写清章号和标题，操作台就更容易找到和教材对应的原件。无需另做入库。',{folder:'课件'}),
@@ -98,7 +99,7 @@ const GUIDE_ROUTES = {
   notes:['学习笔记','随手记下，再回到来源','note notes source'],
   schedule:['课表与自习','安排课程，让操作台寻找自习空档','importTime courseTime plan calendar'],
   overview:['总览与分享','查看进度，分享或接收学习成果','overview queue weak share package receive mobileExport'],
-  settings:['个性化设置','调整阅读体验、AI 参数和提示词','appearance size key model agents prompts']
+  settings:['个性化设置','调整阅读体验、AI 参数和提示词','appearance size key relay model agents prompts']
 };
 const guideIds = route=>GUIDE_ROUTES[route][2].split(' ');
 const GUIDE = {active:false, route:'quick', index:0, token:0, routing:false, target:null, minimized:false};

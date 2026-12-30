@@ -299,6 +299,9 @@ class DashboardConsole:
     def _estimate(detail, estimate):
         if estimate.get("calls") is not None:
             detail.append("预计模型调用 %s 次。" % estimate["calls"])
+        if estimate.get("uses_relay"):
+            detail.append("费用按中转站实际用量结算。")
+            return
         for field in _CNY_FIELDS:
             if type(estimate.get(field)) in (int, float):
                 detail.append("预计费用上界 ¥%.4f。" % estimate[field])

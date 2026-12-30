@@ -42,6 +42,8 @@ function chooseSettingsPage(view, tab){
     renderDashboardAppearance($('[data-settings-appearance]',pane));
   } else if(tab==='console'){
     renderConsoleSettings(view,pane);
+  } else if(tab==='relay'){
+    renderRelaySettings(view,pane);
   } else {
     renderPromptSettings(view,pane,view.groups.find(group=>'prompt:'+group.id===tab));
   }
@@ -106,6 +108,12 @@ async function openSettings(tab='appearance'){
     view.ready=true;
     view.fields=data.pipelines.find(pipeline=>pipeline.id==='console')?.fields || [];
     view.groups=data.prompt_groups || [];
+    if(data.relay){
+      view.relay=data.relay;
+      menu.insertAdjacentHTML('beforeend',button('relay','API 中转站'));
+      mobile.insertAdjacentHTML('beforeend',option('relay','API 中转站'));
+      if(tab==='relay' && view.tab==='appearance') chooseSettingsPage(view,'relay');
+    }
     menu.insertAdjacentHTML('beforeend', view.groups.length ? '<div class="settings-menu-label">功能提示词</div>'+
       view.groups.map(group=>button('prompt:'+group.id,group.label)).join('') : '');
     if(view.groups.length){
@@ -126,7 +134,7 @@ async function openSettings(tab='appearance'){
 function closeSettings(){
   if (!settingsDialog.open) return true;
   if(settingsView.busy) return false;
-  if((settingsView.values.size || settingsView.promptDrafts.size) &&
+  if((settingsView.relayDirty || settingsView.values.size || settingsView.promptDrafts.size) &&
      !window.confirm('设置有未保存的改动。关闭后将丢弃这些改动，确定关闭吗？')) return false;
   settingsDialog.close();
   settingsView=null;
@@ -163,6 +171,14 @@ function renderConsoleSettings(view,pane){
     settingsStatus(status,view.loadError || (view.ready ? '当前看板未提供操作台参数。' : '正在读取参数…'),Boolean(view.loadError));
     pane.append(status);
     return;
+  }
+  if(view.relay){
+    const active=view.relay.enabled && view.relay.scopes.includes('console');
+    pane.insertAdjacentHTML('beforeend',`<div class="relay-link"><span>${active ?
+      '操作台正在使用中转站 · '+esc(view.relay.model)+'。下方保留原连接配置。' :
+      '使用第三方模型服务时，可单独配置地址、密钥和模型。'}</span>
+      <button type="button" class="text-btn" data-open-relay>API 中转站 ›</button></div>`);
+    $('[data-open-relay]',pane).onclick=()=>chooseSettingsPage(view,'relay');
   }
   const byKey=new Map(view.fields.map(field=>[field.key,field]));
   const assigned=new Set(consoleFieldGroups.flatMap(([,keys])=>keys));

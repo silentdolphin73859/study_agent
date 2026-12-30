@@ -1,6 +1,6 @@
 """Prepare and save missing reference answers before the chapter exam analysis."""
 
-from . import config, db, prompt_settings, question_bank, question_exam_tags as tags
+from . import config, db, relay, prompt_settings, question_bank, question_exam_tags as tags
 
 VERSION = "coach-exam-answers-v1"
 TAG_VERSION = "coach-exam-tags-v1"
@@ -12,6 +12,9 @@ class Preparation:
         self.chapter = chapter
         self.model = ((config.value_of("CONSOLE_SUBAGENT_MODEL") if integrated else "")
                       or config.value_of("CONSOLE_MODEL"))
+        profile = relay.active("console")
+        if profile:
+            self.model = (profile.worker if integrated else "") or profile.model
         self.revision = prompt_settings.revision("coach_exam_answers", VERSION)
         self.tag_revision = prompt_settings.revision("coach_exam_tags", TAG_VERSION)
         self.offered = {}
