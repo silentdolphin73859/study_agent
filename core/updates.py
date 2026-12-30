@@ -6,9 +6,10 @@ import re
 import subprocess
 import threading
 import time
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 # git archive substitutes this for source ZIPs and the Windows bundle.
 ARCHIVE_SHA = "$Format:%H$"
 REPO = "silentdolphin73859/study_agent"
@@ -33,11 +34,19 @@ def _revision():
     return ""
 
 
+class _PublicAPI(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        url = urlsplit(newurl)
+        if url.scheme != "https" or url.netloc != "api.github.com":
+            raise ValueError("Unexpected redirect for version metadata")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _get(path):
     request = Request("https://api.github.com/repos/" + REPO + "/" + path,
                       headers={"User-Agent": "StudyAgent/" + VERSION,
                                "Accept": "application/vnd.github+json"})
-    with urlopen(request, timeout=6) as response:
+    with build_opener(_PublicAPI()).open(request, timeout=10) as response:
         return json.loads(response.read(2_000_000))
 
 
@@ -52,7 +61,13 @@ def _probe():
     tag = release["tag_name"]
     result = {"current": VERSION, "latest": tag, "kind": "current"}
     if _version(tag) > _version(VERSION):
-        return dict(result, kind="release", id="release:" + tag)
+        from .update_download import asset, UpdateError
+        try:
+            _, size, _ = asset(release, tag)
+            details = {"installable": True, "size": size}
+        except UpdateError as exc:
+            details = {"installable": False, "reason": str(exc)}
+        return dict(result, kind="release", id="release:" + tag, **details)
     # Only a public tag is sent for comparison. Never send a local commit ID.
     revision = _revision()
     if revision:

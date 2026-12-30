@@ -58,9 +58,11 @@ async function openSettings(tab='appearance'){
   }
   const view={tab,ready:false,busy:false,fields:[],groups:[],values:new Map(),promptDrafts:new Map()};
   settingsView=view;
+  const version=document.title.match(/v\d+\.\d+\.\d+/)?.[0] || '本机版';
   settingsBox.innerHTML=`
     <header class="settings-heading">
-      <h2 id="settings-title">设置</h2>
+      <div class="settings-identity"><h2 id="settings-title">设置</h2>
+        <button type="button" class="settings-version" aria-label="当前版本 ${version}">${version}</button></div>
       <div class="settings-heading-actions">
         <button type="button" class="text-btn" data-settings-updates>检查更新</button>
         <button type="button" class="text-btn" data-settings-guide>使用指南</button>
@@ -76,6 +78,22 @@ async function openSettings(tab='appearance'){
       <section id="settings-pane" class="settings-main" aria-label="设置内容"></section>
     </div>`;
   $('[data-settings-close]',settingsBox).onclick=closeSettings;
+  const versionButton=$('.settings-version',settingsBox);
+  versionButton.disabled=Boolean(FIRST?.public_demo);
+  let presses=0, firstPress=0;
+  versionButton.onclick=()=>{
+    if(view.busy || FIRST?.public_demo || !view.relay) return;
+    const now=performance.now();
+    if(!presses || now-firstPress>4500){firstPress=now;presses=0;}
+    if(++presses<5) return;
+    presses=0;
+    if(!view.relayVisible){
+      view.relayVisible=true;
+      $('[data-settings-tab="console"]',menu).insertAdjacentHTML('afterend',button('relay','API 中转站'));
+      $('option[value="console"]',mobile).insertAdjacentHTML('afterend',option('relay','API 中转站'));
+    }
+    chooseSettingsPage(view,'relay');
+  };
   const updatesButton=$('[data-settings-updates]',settingsBox);
   updatesButton.hidden=Boolean(FIRST?.public_demo);
   updatesButton.onclick=()=>void checkDashboardUpdate(true);
@@ -108,12 +126,7 @@ async function openSettings(tab='appearance'){
     view.ready=true;
     view.fields=data.pipelines.find(pipeline=>pipeline.id==='console')?.fields || [];
     view.groups=data.prompt_groups || [];
-    if(data.relay){
-      view.relay=data.relay;
-      menu.insertAdjacentHTML('beforeend',button('relay','API 中转站'));
-      mobile.insertAdjacentHTML('beforeend',option('relay','API 中转站'));
-      if(tab==='relay' && view.tab==='appearance') chooseSettingsPage(view,'relay');
-    }
+    view.relay=data.relay;
     menu.insertAdjacentHTML('beforeend', view.groups.length ? '<div class="settings-menu-label">功能提示词</div>'+
       view.groups.map(group=>button('prompt:'+group.id,group.label)).join('') : '');
     if(view.groups.length){
@@ -172,13 +185,19 @@ function renderConsoleSettings(view,pane){
     pane.append(status);
     return;
   }
-  if(view.relay){
+  if(view.relayVisible && view.relay){
     const active=view.relay.enabled && view.relay.scopes.includes('console');
     pane.insertAdjacentHTML('beforeend',`<div class="relay-link"><span>${active ?
       '操作台正在使用中转站 · '+esc(view.relay.model)+'。下方保留原连接配置。' :
       '使用第三方模型服务时，可单独配置地址、密钥和模型。'}</span>
       <button type="button" class="text-btn" data-open-relay>API 中转站 ›</button></div>`);
     $('[data-open-relay]',pane).onclick=()=>chooseSettingsPage(view,'relay');
+  }
+  if(!view.relayVisible && view.relay?.enabled && view.relay.scopes.includes('console')){
+    const hint=document.createElement('p');
+    hint.className='settings-status relay-desc';
+    hint.textContent='操作台正在使用自定义连接 · '+view.relay.model+'。以下默认连接参数仍会保留。';
+    pane.append(hint);
   }
   const byKey=new Map(view.fields.map(field=>[field.key,field]));
   const assigned=new Set(consoleFieldGroups.flatMap(([,keys])=>keys));

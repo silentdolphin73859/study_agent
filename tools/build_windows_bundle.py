@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -14,7 +15,11 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = "study_agent-v1.1.2"
+sys.path.insert(0, str(ROOT))
+from core import updates
+from core.update_package import package, release_name
+
+PACKAGE = f"study_agent-v{updates.VERSION}"
 PYTHON_ARCHIVE = "cpython-3.13.18+20261208-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 PYTHON_URL = (
     "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/"
@@ -55,10 +60,16 @@ def build(output: Path, cache: Path, ref: str) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     python_path = runtime_archive(cache / PYTHON_ARCHIVE, PYTHON_URL, PYTHON_SHA256)
     node_path = runtime_archive(cache / NODE_ARCHIVE, NODE_URL, NODE_SHA256)
-    tree = subprocess.check_output(["git", "archive", "--format=zip", ref], cwd=ROOT)
+    commit = subprocess.check_output(["git", "rev-parse", ref + "^{commit}"], cwd=ROOT, text=True).strip()
+    tree = subprocess.check_output(["git", "archive", "--format=zip", commit], cwd=ROOT)
+    small = output.with_name(release_name(updates.VERSION))
+    if output == small:
+        raise ValueError("Choose distinct names for the full bundle and the update asset")
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".study-agent-build-") as staging:
+        update = Path(staging) / small.name
+        package(tree, updates.VERSION, commit, update)
         candidate = Path(staging) / output.name
         with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
             with zipfile.ZipFile(io.BytesIO(tree)) as source:
@@ -75,6 +86,8 @@ def build(output: Path, cache: Path, ref: str) -> None:
             with zipfile.ZipFile(node_path) as source:
                 copy_zip(source, bundle, f"{PACKAGE}/runtime/node/", trim="node-v24.9.0-win-x64/")
         candidate.replace(output)
+        update.replace(small)
+        print(small)
 
 
 def main() -> None:

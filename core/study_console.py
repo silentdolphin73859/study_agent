@@ -24,7 +24,7 @@ from core import chat, config, db, prompt_settings, relay, study_coach, timetabl
 from core import console_capabilities as catalog
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNTIME = config.BUNDLE_ROOT / ".runtime" / "harness"
+RUNTIME = Path(os.environ.get("STUDY_AGENT_INSTALL_ROOT") or config.BUNDLE_ROOT) / ".runtime" / "harness"
 SCRIPTS = config.BUNDLE_ROOT / "tools" / "study_console"
 LOG = logging.getLogger(__name__)
 HISTORY_INLINE = 36_000

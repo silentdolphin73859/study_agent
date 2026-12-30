@@ -6755,7 +6755,68 @@ class Handler(BaseHTTPRequestHandler):
                               int(info.get("code") or 500))
         self._send(200, png, "image/png")
 
+    def _guard_request(self, handle):
+        manager = getattr(self.server, "installer", None)
+        if manager is None:
+            return handle()
+        if not manager.begin_request():
+            if self.command == "GET" and urlparse(self.path).path == "/":
+                waiting = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                           '<meta http-equiv="refresh" content="3"><title>看板正在更新</title>'
+                           '<main style="margin:15vh auto;max-width:32em;font-family:system-ui">'
+                           '<h2>看板正在更新</h2>重启完成后将自动返回，请保持启动窗口打开。</main></html>')
+                return self._send(200, waiting.encode(), "text/html; charset=utf-8")
+            return self._json({"error": "正在切换看板版本，请等待重启完成。"}, 503)
+        try:
+            return handle()
+        finally:
+            manager.end_request()
+
+    def _update_request(self, path):
+        from core import updates
+        from core.update_package import UpdateError
+
+        post = self.command == "POST"
+        if self.public_demo or not study_console.browser_request(self, post=post):
+            return self._json({"error": "仅限本机看板更新。"}, 403)
+        manager = getattr(self.server, "installer", None)
+        if not post and path == "/api/updates/status":
+            if manager is None:
+                return self._json({"available": False, "current": updates.VERSION, "phase": "idle"})
+            return self._json(manager.status())
+        if not post and path == "/api/updates":
+            manual = parse_qs(urlparse(self.path).query).get("manual") == ["1"]
+            offer = dict(updates.check(manual=manual))
+            if offer.get("installable") and not (manager and manager.available):
+                offer.update(installable=False, reason="请用本机发行版 start.cmd 启动以启用看板内更新。")
+            return self._json(offer)
+        if post and path == "/api/updates/install":
+            if (not manager or not manager.available or
+                    self.headers.get("Origin") != "http://" + self.headers.get("Host", "") or
+                    self.headers.get("Transfer-Encoding")):
+                return self._json({"error": "请从本机发行版看板发起更新。"}, 403)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 4096:
+                    raise ValueError
+                self.connection.settimeout(8)
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or set(body) != {"id", "confirmed"}:
+                    raise ValueError
+                return self._json(manager.start(body), 202)
+            except (ValueError, TimeoutError):
+                return self._json({"error": "更新请求格式不正确。"}, 400)
+            except UpdateError as exc:
+                return self._json({"error": str(exc)}, 409)
+        return self._json({"error": "未知的更新操作。"}, 404)
+
     def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/api/updates", "/api/updates/status"):
+            return self._update_request(path)
+        return self._guard_request(self._get)
+
+    def _get(self):
         if urlparse(self.path).path.startswith("/api/console/"):
             return self._console_request("GET")
         if urlparse(self.path).path.startswith("/api/review-selftest/"):
@@ -6955,11 +7016,6 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             # ---------------- 设置 ----------------
-            if path == "/api/updates":
-                if self.public_demo or not study_console.browser_request(self):
-                    return self._json_auto({"error": "仅限本机看板检查更新"})
-                from core import updates
-                return self._json_auto(updates.check(manual=qs.get("manual") == "1"))
             if path == "/api/settings":
                 data = api_settings()
                 if self.public_demo or not study_console.browser_request(self):
@@ -7120,7 +7176,9 @@ class Handler(BaseHTTPRequestHandler):
         分派体原样保留在 _do_post（缩进不变，不做重排以免引入新错）。
         """
         try:
-            self._do_post()
+            if urlparse(self.path).path == "/api/updates/install":
+                return self._update_request("/api/updates/install")
+            return self._guard_request(self._do_post)
         except Exception as e:  # noqa: BLE001
             import traceback
             traceback.print_exc()       # 500 原因要看服务端
@@ -7826,6 +7884,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": study_console.catalog.redact(str(exc))[:500]}, 400)
 
 
+def _update_busy():
+    return (study_console.console.active is not None or _INGEST_LOCK.locked()
+            or _SHARE_LOCK.locked() or bool(_subject_running()))
+
+
 class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
 
@@ -7874,6 +7937,8 @@ def main(argv=None, *, handler=Handler):
     except OSError as error:
         print(f"无法监听 {url}，请检查端口占用。{error}", file=sys.stderr)
         return 1
+    from core.app_upgrade import Installer
+    srv.installer = Installer(srv, config.ROOT, _update_busy, demo=handler.public_demo)
     print(f"学习看板已启动: {url}")
     print(f"  学科: {subj['name']}（{subj['slug']}）")
     print(f"  资料库: {config.DB_PATH}")
@@ -7891,7 +7956,7 @@ def main(argv=None, *, handler=Handler):
         print('\n已停止')
     finally:
         srv.server_close()
-    return 0
+    return srv.installer.exit_code()
 
 
 

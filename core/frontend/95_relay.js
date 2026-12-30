@@ -6,6 +6,7 @@ function renderRelaySettings(view,pane){
   pane.innerHTML=`
     <div class="relay-heading">
       <h3>API 中转站</h3>
+      <span class="small muted">关闭设置后入口会隐藏，已保存的配置继续生效。</span>
       <span class="relay-state ${saved.enabled?'on':''}">${saved.enabled?'已启用':'使用原配置'}</span>
     </div>
     <div class="settings-status relay-desc">${saved.enabled?
