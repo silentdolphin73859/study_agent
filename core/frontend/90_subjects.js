@@ -258,7 +258,13 @@ document.addEventListener('keydown', e => {
       return;
     }
   }
-  if (e.key==='/' && document.activeElement!==$('#q')){ e.preventDefault(); $('#q').focus(); }
+  if (e.key==='/' && !e.defaultPrevented && !e.isComposing && !e.ctrlKey && !e.altKey && !e.metaKey){
+    const target = e.composedPath?.()[0] || e.target;
+    if (target?.isContentEditable || target?.closest?.('input, textarea, select, [role="textbox"], [contenteditable]') ||
+        document.querySelector('dialog[open], #modal.on')) return;
+    e.preventDefault();
+    $('#q').focus();
+  }
 });
 $('#q').addEventListener('keydown', e => {
   if (e.key==='Enter' && $('#q').value.trim()) doSearch($('#q').value.trim());

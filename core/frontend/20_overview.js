@@ -1,5 +1,6 @@
 // ---------------- 总览：各页签的学习摘要与快捷入口 ----------------
 async function viewOverview(){
+  const pageActive = activeView.bind(null,'overview',navigationEpoch);
   if (!SUBJ.loaded) await subjLoad();
   const subject = SUBJ.loaded ? SUBJ.cur : '';
   // 使用各页签的只读接口；单项失败不影响其它区块，且不触发模型或写入。
@@ -18,7 +19,7 @@ async function viewOverview(){
       read('/api/textbook-kp/due'),
       read('/api/preview/options'),
     ]);
-  if (!subject || SUBJ.cur !== subject) return;
+  if (!pageActive() || !subject || SUBJ.cur !== subject) return;
   if (!d || d._overviewError){
     $('#view').innerHTML = `<div class="empty">总览读取失败：${esc(d && d._overviewError || '数据暂不可用')}<br>
       <button class="ghost" onclick="go('overview')">重新读取</button></div>${shareOverviewMarkup()}`;

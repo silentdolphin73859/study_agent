@@ -20,7 +20,7 @@ async function viewQuestionBank(subject, tabs){
     <div id="qb-type-grid" class="qb-type-grid" role="group" aria-label="题型"></div>
     <div class="row qb-list-heading" hidden>
       <h3 id="qb-list-title"></h3>
-      <button class="ghost" id="qb-tag-build" hidden>研判本章考点</button>
+      <button class="ghost" id="qb-tag-build" hidden title="涵盖本章全部资料与题型，不受当前筛选限制">研判整章考点</button>
     </div>
     <div id="qb-exam-tools" class="row" hidden>
       <details id="qb-tag-filter"><summary>考点筛选</summary><div id="qb-tag-options"></div></details>
@@ -29,11 +29,11 @@ async function viewQuestionBank(subject, tabs){
     <div id="qb-questions"></div><div id="qb-pages" class="row"></div>
     <details id="qb-management" class="qb-management">
       <summary>摘题与数据管理</summary>
-      <p class="small muted">在操作台描述要摘取的章节和资料，由子代理读取原件。</p>
+      <p class="small muted">摘题草稿带入已选来源和章节，提取全部题型。题型和考点筛选仅用于浏览。清除操作影响本学科所有资料与章节。</p>
       <button class="act" type="button" id="qb-coach">打开操作台摘题</button>
       <div class="row" aria-label="题库数据管理">
-        <button class="ghost" type="button" id="qb-clear-questions" style="color:var(--bad)">清除摘题数据</button>
-        <button class="ghost" type="button" id="qb-clear-exam-tags" style="color:var(--bad)">清除考点数据</button>
+        <button class="ghost" type="button" id="qb-clear-questions" style="color:var(--bad)">清除本学科全部摘题</button>
+        <button class="ghost" type="button" id="qb-clear-exam-tags" style="color:var(--bad)">清除本学科全部考点标签</button>
       </div>
     </details></div>`;
   const host = $('#question-bank');
@@ -48,9 +48,15 @@ async function viewQuestionBank(subject, tabs){
   const sourceFilter = () => Q_BANK_VIEW.source ? {source_id:Q_BANK_VIEW.source} : {};
   const examBuild = $('#qb-tag-build', host);
   let displayRequest = 0, catalogRequest = 0;
-  $('#qb-coach', host).onclick = () => coachGo('questions', selectedChapter() ? Q_BANK_VIEW.chapter : null);
+  let sourceLabels = new Map();
+  const sourceLabel=()=>sourceLabels.get(Q_BANK_VIEW.source)||'';
+  $('#qb-coach', host).onclick = () => coachGo('questions', selectedChapter() ? Q_BANK_VIEW.chapter : null, {file:sourceLabel()});
   examBuild.onclick = () => {
-    if (selectedChapter()) coachGo('exam', Q_BANK_VIEW.chapter);
+    if (selectedChapter()){
+      const type=typeGrid.querySelector('[aria-pressed="true"] > span')?.textContent;
+      const browse=[sourceLabel(),type,...Q_BANK_VIEW.tags].filter(Boolean).join('、');
+      coachGo('exam', Q_BANK_VIEW.chapter,{browse});
+    }
   };
   const clearQuestions = $('#qb-clear-questions', host);
   const clearExamTags = $('#qb-clear-exam-tags', host);
@@ -68,7 +74,9 @@ async function viewQuestionBank(subject, tabs){
       const message = questions
         ? `将永久删除当前学科的 ${Number(counts.question_bank_items || 0)} 条摘题记录、${tags} 条考点记录，以及关联的答案和生成缓存。原资料与入库切块保留。`
         : `将永久删除当前学科的 ${tags} 条考点记录，连同人工锁定的标签、章节词表、生成记录和缓存。题目和答案保留。`;
-      if (!await confirmBox(title + '？', message + ' 此操作不可撤销。') || !current()) return;
+      const range='范围为当前整门学科，所有章节和资料来源都会受影响。';
+      const locks=report.locked?('含 '+Number(report.locked)+' 条人工锁定的考点标签。'):'';
+      if (!await confirmBox(title + '？', range + message + locks + ' 此操作不可撤销。') || !current()) return;
       await questionBankPost(subject, 'clear', {scope, confirmed:true, expected:counts});
       if (!current()) return;
       Q_BANK_VIEW.tags = [];
@@ -250,9 +258,9 @@ async function viewQuestionBank(subject, tabs){
     const scrollTop = document.scrollingElement?.scrollTop;
     const rows = data.items.map(item => `<details class="qbank-item" data-question="${esc(item.id)}" ${open.has(item.id) ? 'open' : ''}>
       <summary>${requested === Q_BANK_ALL ? `<span class="qb-item-chapter">${esc(item.chapter_name)}</span>` : ''}
-      ${mdInline(item.stem.split('\n')[0].slice(0, 110))}${item.incomplete ? ' <span class="badge warn">原题待核对</span>' : ''}</summary>
-      ${questionBankPromptMarkup(item)}
-      ${questionBankOptionMarkup(item)}
+      ${questionBankPrintedLabel(item)}${mdInline(item.stem.split('\n')[0].slice(0, 110))}${item.incomplete || item.source_alerts?.length ? ' <span class="badge warn">原题待核对</span>' : ''}</summary>
+      ${/[\n\r]/.test(item.stem)||Array.from(item.stem).length>110||item.pieces?.length||item.visuals?.length||item.coach_figures?.length ? questionBankPromptMarkup(item) : ''}
+      ${questionBankSourceAlert(item)}${questionBankOptionMarkup(item)}
       ${item.fidelity_flags?.includes('image_options_kept_as_group') ? '<p class="small muted">选项图按原页成组保留。</p>' : ''}
       ${item.fidelity_flags?.includes('source_answer_not_located') ? '<p class="small muted">未找到可确认的原文答案。</p>' : ''}
       ${item.coach_workbook ? `<p class="small muted">原书第 ${esc(item.coach_workbook.chapter)} 章 · ${esc(item.coach_workbook.heading)}${item.coach_workbook.shared_label ? ` · 共用选项 ${esc(item.coach_workbook.shared_label)}` : ''}</p>` : ''}
@@ -262,7 +270,8 @@ async function viewQuestionBank(subject, tabs){
         '<p class="small muted">部分图形或公式没有可核对的文字，已保留出处。</p>' : ''}
       <div data-qb-answer-slot></div>
       ${item.coach_refs?.length ? '<div class="coach-refs">' + coachSourceMarkup(item.coach_refs) + '</div>' : ''}
-      <p class="small muted"><button class="text-btn" data-qb-source="${Number(item.doc_id)}">来源 · ${esc(item.title)}</button> ${item.refs.map(ref => `<button class="text-btn" data-qb-chunk="${Number(ref.chunk_id)}">${esc(ref.ref || '查看出处')}</button>`).join(' ')}</p>
+      ${item.coach_refs?.length && !item.refs?.length ? '' :
+        `<p class="small muted"><button class="text-btn" data-qb-source="${Number(item.doc_id)}">来源 · ${esc(item.title)}</button> ${item.refs.map(ref => `<button class="text-btn" data-qb-chunk="${Number(ref.chunk_id)}">${esc(ref.ref || '查看出处')}</button>`).join(' ')}</p>`}
       <div class="row"><label>移到章节 <select aria-label="移到章节"><option value="">待归章</option>${chapterOptions(data.chapters)}</select></label>
       <button class="ghost" data-qb-assign="${esc(item.id)}">保存章节</button></div><div class="qb-exam-slot" data-qb-tag-slot="${esc(item.id)}"></div></details>`).join('');
     questionsHost.dataset.context = context;
@@ -290,6 +299,7 @@ async function viewQuestionBank(subject, tabs){
     const data = await questionBankApi(subject, '', sourceFilter());
     if (!current() || request !== catalogRequest) return;
     const sourceOptions = data.browse_sources || [];
+    sourceLabels = new Map(sourceOptions.map(doc=>[String(doc.id),String(doc.title||doc.path||'')]));
     if (Q_BANK_VIEW.source && !sourceOptions.some(doc => String(doc.id) === Q_BANK_VIEW.source)){
       Q_BANK_VIEW.source = '';
       Q_BANK_VIEW.kind = null;
@@ -358,6 +368,14 @@ function questionBankSourcePieces(parts, item){
   }).join('');
 }
 
+function questionBankPrintedLabel(item){
+  const part = item.coach_answer_check?.section || item.printed_section || item.coach_workbook?.heading;
+  const number = String(item.number || '').trim();
+  if (!number || !/^[0-9０-９]+(?:[-–－][0-9０-９]+)?$/.test(number) || !item.coach_refs?.length) return '';
+  const kind = part ? String(part).replace(/^[一二三四五六七八九十百0-9]+[、.．]/,'')+' · ' : '';
+  return '<span class="qb-item-chapter">'+esc(kind+'原题 '+number)+'</span> ';
+}
+
 function questionBankPromptMarkup(item){
   return `<div class="qb-source-body">${item.pieces?.length ? questionBankSourcePieces(item.pieces,item) : mdToHtml(item.stem)}
     ${questionBankSourcePieces(item.visuals,item)}${questionBankFigureMarkup(item)}</div>`;
@@ -372,7 +390,7 @@ function questionBankAnswerMarkup(item){
       coachSourceMarkup(item.coach_answer_figures,true) + refs.join(' ') + coachSourceMarkup(item.coach_answer_refs)};
   }
   if (item.exam_reference_answer?.answer) return {label:'AI 参考答案',
-    body:'<p class="sub">根据题面生成，供核对。</p>' + mdToHtml(item.exam_reference_answer.answer)};
+    body:'<p class="sub">原件缺少答案。此处为模型拟答，可能有误，请对照教材或老师提供的答案。</p>' + mdToHtml(item.exam_reference_answer.answer)};
   return null;
 }
 
@@ -406,10 +424,16 @@ function questionBankOptionMarkup(item){
   return coachGroupMarkup(item, structured.length > 0 && duplicateGroupOptions) + separateOptions;
 }
 
+function questionBankSourceAlert(item){
+  if(!Array.isArray(item.source_alerts)||!item.source_alerts.length)return '';
+  const refs = item.answer_overlap ? item.coach_answer_refs : item.coach_refs;
+  return `<div class="small qb-source-alert"><b>请对照原页</b> · ${esc(item.source_alerts.join('。'))}。${coachSourceMarkup(refs)}</div>`;
+}
+
 function questionBankTextOptionEntries(options, keys=[]){
   const entries = options.map((value, i) => {
     const text = String(value ?? '');
-    const prefix = /^\s*(?:[（(]\s*([a-zＡ-Ｚａ-ｚ])\s*[）)]|([a-zＡ-Ｚａ-ｚ])\s*[.．、:：)）])\s*/iu.exec(text);
+    const prefix = /^\s*(?:[（(]\s*([a-zＡ-Ｚａ-ｚ])\s*[）)]|([a-zＡ-Ｚａ-ｚ])\s*[.．、:：)），,])\s*/iu.exec(text);
     const key = keys[i] || prefix?.[1] || prefix?.[2] || '';
     return {key: key.normalize('NFKC').toUpperCase(), text: prefix ? text.slice(prefix[0].length) : text};
   });

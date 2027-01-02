@@ -550,6 +550,25 @@ def _put_stream(zf: zipfile.ZipFile, name: str, blocks,
     return n, h.hexdigest()
 
 
+# A text block often contains several exercises or an entire answer page.
+# Selecting one child grants access only to its own content.json / artifact
+# payload. Keep a stable source reference so that a future full import can
+# replace the placeholder in place, preserving local foreign keys.
+_REFERENCE_ONLY = "[仅分享所选内容，未附来源原文]"
+_REFERENCE_HASH = "share-ref-v1:"
+
+
+def _reference_hash(row):
+    value = str(row["content_hash"] or "")
+    if row["text"] == _REFERENCE_ONLY and re.fullmatch(_REFERENCE_HASH + r"[a-f0-9]{64}", value):
+        return value[len(_REFERENCE_HASH):]
+    return None
+
+
+def _chunk_identity(row):
+    return (row["ord"], row["source_ref"], _reference_hash(row) or db.sha256_text(row["text"]))
+
+
 def _iter_chunk_lines(conn: sqlite3.Connection, doc_id: int, selected=None) -> Iterator[str]:
     cur = conn.execute(
         "SELECT id,ord,text,heading_path,topic,source_ref,char_len,token_est,"
@@ -560,6 +579,14 @@ def _iter_chunk_lines(conn: sqlite3.Connection, doc_id: int, selected=None) -> I
             break
         for r in rows:
             if selected is not None and r["id"] not in selected:
+                continue
+            if selected is not None:
+                yield json.dumps({
+                    "id": int(r["id"]), "ord": int(r["ord"]), "text": _REFERENCE_ONLY,
+                    "source_ref": r["source_ref"], "char_len": len(_REFERENCE_ONLY),
+                    "content_hash": _REFERENCE_HASH + _chunk_identity(r)[2],
+                    "created_at": r["created_at"],
+                }, ensure_ascii=False) + "\n"
                 continue
             yield json.dumps({
                 "id": int(r["id"]), "ord": int(r["ord"]), "text": r["text"],
@@ -682,6 +709,9 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
     raw_dir = Path(raw_dir if raw_dir is not None else config.RAW_DIR)
     dbp = Path(db_path if db_path is not None else config.DB_PATH)
 
+    # Old clients may send only a children list. Never depend on a UI flag
+    # for enforcing the boundary between a child and its entire source.
+    minimize_context = minimize_context or children is not None
     if minimize_context and not children:
         raise ShareError("请选择至少一个子文件")
     if minimize_context:
@@ -801,14 +831,13 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
             selected_chunks = set()
             _referenced_chunks(records, selected_chunks)
             _referenced_chunks(artifacts, selected_chunks)
-            subset = [(row["id"], row["chars"], row["has_embedding"]) for row in conn.execute(
-                "SELECT c.id,LENGTH(c.text) chars,e.chunk_id IS NOT NULL AS has_embedding "
-                "FROM chunks c LEFT JOIN embeddings e ON e.chunk_id=c.id WHERE c.doc_id=?", (doc_id,))
-                if row["id"] in selected_chunks]
-            counts.update(chunks=len(subset), embeddings=sum(row[2] for row in subset), figure_desc=0)
-            context_chars = sum(row[1] for row in subset)
+            selected_chunks.intersection_update(row["id"] for row in conn.execute(
+                "SELECT id FROM chunks WHERE doc_id=?", (doc_id,)))
+            counts.update(chunks=len(selected_chunks), embeddings=0, figure_desc=0)
+            context_chars = len(_REFERENCE_ONLY) * len(selected_chunks)
             page_files.clear()
-            warnings.append("此包只包含所选子文件及其引用的切块。")
+            warnings.append("此包保留所选内容与出处，不附来源原文块或向量。"
+                            "导入同一版本的完整资料后，可恢复对应原文与检索。")
         # ---- 知识点产物 ----
         know_items: list[dict] = []
         for suffix, obj in artifacts.items():
@@ -857,7 +886,7 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             n, h = _put_stream(zf, CHUNKS, _iter_chunk_lines(conn, doc_id, selected_chunks))
             files.append({"name": CHUNKS, "bytes": n, "sha256": h})
-            n, h = _put_stream(zf, EMBEDDINGS, _iter_embedding_lines(conn, doc_id, selected_chunks))
+            n, h = _put_stream(zf, EMBEDDINGS, () if minimize_context else _iter_embedding_lines(conn, doc_id))
             files.append({"name": EMBEDDINGS, "bytes": n, "sha256": h})
             n, h = _put_stream(zf, FIGURES, _iter_figure_lines(conn, doc_id) if not minimize_context else ())
             files.append({"name": FIGURES, "bytes": n, "sha256": h})
@@ -912,6 +941,14 @@ def export_doc(doc_id: int, out_path: Path | str | None = None, *,
                 "source_path": _share_source_name(doc.get("path"), root),
                 "source_abs_name": PurePosixPath(str(doc.get("abs_path") or doc.get("path") or "").replace("\\", "/")).name,
             }
+            if minimize_context:
+                # Per-document warnings and OCR metadata may quote unrelated
+                # pages. Keep only routing data needed to reopen this child.
+                doc_out["warnings"] = "[]"
+                doc_out["extra"] = share_content.canonical({
+                    key: value for key, value in share_content.document_extra(doc).items()
+                    if key in {"pages", "n_pages", "study_coach", "chapter", "share_coach_chapter"}
+                })
             doc_out["file_name"] = doc_out["source_abs_name"] or (
                 "%s.%s" % (base, doc.get("kind") or "bin"))
             n, h = _put_text(zf, DOC, json.dumps(doc_out, ensure_ascii=False, indent=2))
@@ -1517,6 +1554,17 @@ def _place_content(conn, doc, doc_id, records, knowledge, id_map, log_dir, actio
     return outputs, remap, outcomes
 
 
+def _restore_shared_chunk(conn, chunk_id, obj):
+    """Fill a selected-only reference after verifying the original text digest."""
+    text = obj["text"]
+    conn.execute("DELETE FROM embeddings WHERE chunk_id=?", (chunk_id,))
+    conn.execute(
+        "UPDATE chunks SET text=?,text_norm=?,heading_path=?,topic=?,char_len=?,"
+        "token_est=?,content_hash=?,created_at=? WHERE id=?",
+        (text, db.normalize_for_match(text), obj.get("heading_path"), obj.get("topic"),
+         len(text), obj.get("token_est"), obj.get("content_hash"), obj.get("created_at") or _now(), chunk_id))
+
+
 def _insert_shared_chunk(conn, doc_id, obj):
     text = obj["text"]
     cur = conn.execute(
@@ -1694,29 +1742,43 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                         extra.update(original_source=rel, original_source_hash=(manifest.get("original") or {}).get("sha256"))
                         conn.execute("UPDATE documents SET path=?,abs_path=?,extra=? WHERE id=?",
                                      (rel, str(new_file), share_content.canonical(extra), new_doc_id))
-                local_chunks = {
-                    (r["ord"], r["source_ref"], r["text"]): r["id"] for r in
-                    conn.execute("SELECT id,ord,source_ref,text FROM chunks WHERE doc_id=?", (new_doc_id,))
-                }
+                local_chunks = {}
+                reference_ids = set()
+                for r in conn.execute("SELECT id,ord,source_ref,text,content_hash FROM chunks WHERE doc_id=?",
+                                      (new_doc_id,)):
+                    local_chunks[_chunk_identity(r)] = r["id"]
+                    if _reference_hash(r):
+                        reference_ids.add(r["id"])
                 src_to_new = {}
                 n = m = n_fig = 0
                 for item in _Entry(zf, CHUNKS, _manifest_sha(manifest, CHUNKS)).lines():
-                    local_id = local_chunks.get((item["ord"], item.get("source_ref"), item["text"]))
+                    item.setdefault("source_ref", None)
+                    item.setdefault("content_hash", None)
+                    key = _chunk_identity(item)
+                    local_id = local_chunks.get(key)
+                    is_reference = _reference_hash(item) is not None
                     if local_id is None and fill_context:
                         local_id = _insert_shared_chunk(conn, new_doc_id, item)
-                        local_chunks[(item["ord"], item.get("source_ref"), item["text"])] = local_id
+                        local_chunks[key] = local_id
+                        if is_reference:
+                            reference_ids.add(local_id)
                         n += 1
+                    elif fill_context and local_id in reference_ids and not is_reference:
+                        _restore_shared_chunk(conn, local_id, item)
+                        reference_ids.remove(local_id)
                     if local_id is not None and isinstance(item.get("id"), int):
                         src_to_new[item["id"]] = local_id
                 if fill_context:
                     for obj in _Entry(zf, EMBEDDINGS, _manifest_sha(manifest, EMBEDDINGS)).lines():
                         nid = src_to_new.get(obj.get("src_id"))
-                        if nid is not None:
+                        if nid is not None and nid not in reference_ids:
                             m += conn.execute(
                                 "INSERT OR IGNORE INTO embeddings(chunk_id,model,dim,vec) VALUES(?,?,?,?)",
                                 (nid, pm, pd, base64.b64decode(obj["vec_b64"], validate=True))).rowcount
-                    if not partial_context:
+                    if not partial_context and not reference_ids:
                         extra.pop("source_context_partial", None)
+                    elif not partial_context and reference_ids:
+                        warnings.append("部分出处与本次资料不完全一致，已保留对应页码，未强行关联原文。")
                     n_local, n_chars = conn.execute(
                         "SELECT COUNT(*), COALESCE(SUM(LENGTH(text)),0) FROM chunks WHERE doc_id=?", (new_doc_id,)).fetchone()
                     conn.execute("UPDATE documents SET n_chunks=?,n_chars=?,extra=? WHERE id=?",
@@ -1796,9 +1858,12 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                 ord_to_new: dict[int, list[int]] = {}
                 _ipc(progress, "chunks", 0, info["counts"].get("chunks") or 0)
                 n = 0
+                reference_ids = set()
                 for obj in _Entry(zf, CHUNKS, _manifest_sha(manifest, CHUNKS)).lines():
                     o = int(obj["ord"])
                     nid = _insert_shared_chunk(conn, new_doc_id, obj)
+                    if obj.get("content_hash") and _reference_hash(obj):
+                        reference_ids.add(nid)
                     if isinstance(obj.get("id"), int):
                         src_to_new[int(obj["id"])] = nid
                     ord_to_new.setdefault(o, []).append(nid)
@@ -1826,13 +1891,17 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
                         nid = cands[0]
                     conn.execute("INSERT INTO embeddings(chunk_id,model,dim,vec) VALUES(?,?,?,?)",
                                  (nid, pm, pd, blob))
+                    if nid in reference_ids:
+                        raise ShareError("仅含出处的切块不能附带原文向量")
                     used.add(nid)
                     m += 1
                     if m % 200 == 0:
                         _ipc(progress, "embeddings", m, n_emb["total"])
                 _ipc(progress, "embeddings", m, m)
-                if m != n:
-                    warnings.append("导入了 %d 块和 %d 条向量；缺少向量的块仅支持关键词检索" % (n, m))
+                if reference_ids:
+                    warnings.append("仅分享所选内容的出处没有原文向量。导入同版本完整资料后可恢复原文检索。")
+                elif m != n:
+                    warnings.append("导入了 %d 块和 %d 条向量，缺少向量的块仅支持关键词检索" % (n, m))
 
                 if FIGURES in members:
                     for obj in _Entry(zf, FIGURES, _manifest_sha(manifest, FIGURES)).lines():
@@ -1850,7 +1919,32 @@ def import_package(zip_path: Path | str, *, db_path: Path | str | None = None,
             k_out, remap_stats, outcomes = _place_content(
                 conn, doc, new_doc_id, records, know, src_to_new, log_dir,
                 conflict_action, written, replaced, reuse)
+            coach_items = [r["payload"] for r in records or [] if r.get("kind") == share_content.QUESTION
+                           and isinstance(r.get("payload"), dict) and r["payload"].get("coach_extracted")]
+            local = new_file or (Path(hit["abs_path"]) if hit and hit["abs_path"] else None)
+            if (local and (new_file or coach_items) and local.resolve().is_relative_to(raw_dir.resolve())
+                    and local.is_file() and sha256_file(local) == doc["content_hash"]):
+                stat = local.stat()
+                if new_file and orig_entry and _manifest_sha(manifest, orig_entry) == doc["content_hash"]:
+                    # Only a verified original gets the receiver's timestamp. A
+                    # text-only merge must never certify an edited local source.
+                    conn.execute("UPDATE documents SET size_bytes=?,mtime=? WHERE id=?",
+                                 (stat.st_size, stat.st_mtime, new_doc_id))
+                if coach_items:
+                    # Even an overwrite with a single question (no embedded
+                    # original) must keep the matching local PDF usable.
+                    actual = local.resolve().relative_to(raw_dir.resolve()).as_posix()
+                    replacement = (actual, f"{stat.st_size}:{stat.st_mtime_ns}")
+                    mapped = {}
+                    for item in coach_items:
+                        refs = item.get("coach_refs")
+                        if isinstance(refs, list) and refs and isinstance(refs[0], dict):
+                            source, version = refs[0].get("file"), refs[0].get("version")
+                            if isinstance(source, str) and isinstance(version, str):
+                                mapped[(source, version)] = replacement
+                    share_content.relink_question_files(conn, new_doc_id, mapped)
             share_content.reroute_point_references(conn, doc["content_hash"])
+            share_content.relink_textbook(conn, doc["content_hash"])
 
             # 页图：写到本库 logs/figure_desc/<新文件名 stem>/，供"以后重跑识图"复用
             n_pages = 0

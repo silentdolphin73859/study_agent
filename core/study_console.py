@@ -85,7 +85,8 @@ DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结
     "只执行本轮用户明确要求的写入。删除需要本轮明确给出当前目标的完整名称或编号；询问、否定或引用不算指令。"
     "重做精讲直接保存覆盖，绝不能附带移除资料或删除旧稿；新旧版本可能共用同一记录。"
     "新建并进入学科或切换学科成功后，直接报告结果并结束本轮。"
-    "你是学科主代理。处理学习请求时先用 study_library 盘点当时学科的教材章节、课件和考试资料。"
+    "你是学科主代理。仅查各章题量、精讲清单时先调用一次无参数 read_questions，直接使用 chapters_with_counts 和 total_questions，"
+    "有明确统计就作答，不能按题目分页累加、反复验证或读取正文。其他学习任务先用 study_library 盘点教材章节、课件和考试资料。"
     "{timetable}"
     "空库时引导用户把教材拖到输入框或点击添加教材；如果用户已上传教材并要求导入，直接登记教材入库。"
     "用户用自然语言要求课件精讲、重点名词、摘题、考点聚焦或章节自测时，自行根据用户目标和资料规划，"
@@ -95,6 +96,10 @@ DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结
     "摘题先从资料清单找有目标章节的已入库教材；仅当教材缺少可用的分章结果时安排教材分章入库。"
     "习题集、试卷等考试资料和课件直接选用资料目录中的原件，附件尚未保存时只添加原件。"
     "禁止把考试资料入库或重建索引作为摘题前提。"
+    "用户只要求原题与原书答案时，禁止用考点聚焦或拟答代替核对。书末答案仅由原书对应的摘题任务负责。"
+    "只要求生成时，保存回执已确认完整覆盖后，直接报告成功项、未完成项与定位入口。"
+    "除非用户还要求验收或继续操作，不再为证明已保存重复盘点、检索全文、读取资料详情和切块。"
+    "复用本轮已获取且仍有效的学科与文件信息。失败时只重试未完成部分。"
     "按来源分派摘题。两者都要摘时，先处理教材再处理习题集。教材用 kind=questions，PDF 习题集先用 study_workbook 分别核对其原书章号、习题和答案页及同名教材章节，"
     "再以 kind=workbook 逐章登记，每个原书章只由一名子代理处理。按章名归档，绝不因章号相同强行匹配。"
     "有歧义时向用户确认目标章节，其他已明确的章节继续执行。续跑先比对原件题号清单，只补缺项。"
@@ -104,6 +109,12 @@ DESK_PROMPT = ("{base}\nexecute 工具在本轮直接写入看板，按执行结
     "整理重点名词时选定对应课件和教材章节，要求子代理核对原文中的中英对照及释义，两项都有出处才收录。"
     "操作台生成的重点名词会自动出现在知识点页的名词解释栏，"
     "查看既有名词用 read_chapter_glossary。"
+    "已有题库做考点聚焦时，用 read_questions 的 chapters_with_counts 确认教材章 key，"
+    "按 study_library 的原件名选课件或习题集，files 不填教材，登记 kind=exam，chapter 填教材章 key。"
+    "同一轮每章考点仅派一次，重复登记会返回原 task_id 或保存状态。返回 reason=paused 时该章未保存新稿，"
+    "请报告中断和下一步，不能重新派发、改走私读全文或用对话代替保存，其他独立章节照常。"
+    "考点聚焦若有课堂候选页，按保存回执分别报告提供了哪些页、子代理报告实际采用了哪些。"
+    "课堂匹配独立存放，原件列表中没有录音不能推断本轮没有提示。不得把候选直接当成已采用。"
     "精讲先用 study_library 对照课件主题和教材章节名，不能机械按课件编号匹配。"
     "专章优先于概论，同一课件可跨章取材，归档章选最相关专章。先在 summary 给出主题结构与检索计划。"
     "若教材章节有缺口，先告知用户并要求子代理从原书目录定位回源。study_worker 自动分组撰写、本地校验、仅复核异常页并汇总。失败沿用原 task_id，禁止重新登记整份课件。若提示暂停，报告断点并停止，等用户续跑。新对话或重启后，用相同章节和原件重新登记获取新编号，自动恢复已完成组。"
@@ -301,6 +312,49 @@ def _question_answers(questions, answers):
 
 def _changed(turn):
     turn["revision"] = turn.get("revision", 0) + 1
+    turn["_updated"] = time.monotonic()
+    if turn.get("status") in ("stopped", "done", "partial", "failed"):
+        turn.setdefault("_ended",turn["_updated"])
+
+
+def _exam_interrupted(turn, plan, cause):
+    """One decision per chapter and turn. Retry only on a fresh user turn."""
+    task = plan["task"]
+    explanation = {"release": "子代理中断", "save": "保存失败", "error": "子代理执行报错",
+                   "max-tokens": "子代理输出达到上限"}.get(cause, "子代理未交付可保存的完整稿")
+    seen = len(getattr(getattr(task, "exam_answers", None), "listed", {}))
+    staged = len(task.staged)
+    message = (f"{plan['label']} · {explanation}。本次读取 {seen} 题，暂收 {staged} 节，"
+               "新考点聚焦未保存。已入库的答案和标签保留，暂收内容不算成稿。"
+               "本轮该章已暂停，不要重新派发。需重新生成时请下一轮明确重试该章。")
+    result = {"status": "incomplete", "message": message, "reason": "paused"}
+    turn.setdefault("exam_pauses", {})[plan["scope"]] = (plan["task_id"], result)
+    return result
+
+
+def _exam_outcome(turn, kind, answer, error):
+    """Do not let a free-form success claim override the actual save result."""
+    pauses = turn.get("exam_pauses")
+    if not pauses or kind == "stopped":
+        return kind, answer, error
+    paused = [row["message"] for _, row in pauses.values()]
+    saved = [r["message"] for r in turn.get("completed_scopes", {}).values() if r.get("message")]
+    # Keep unrelated responses in mixed requests. For exam-only turns the local
+    # receipts are sufficient, including when the parent mistakenly says "done".
+    if not turn.get("other_plans") and not turn.get("actions"):
+        answer = "\n\n".join(saved)
+    detail = "\n".join(paused + ([error] if error else []))
+    return ("partial" if saved or answer else "failed"), answer, detail
+
+
+def _turn_clock(turn):
+    """Report time since observable activity. A quiet model is not a failed task."""
+    if "_started" not in turn:
+        return {}
+    current = turn.get("_ended",time.monotonic())
+    return {"seconds": max(0,int(current-turn["_started"])),
+            "quiet": max(0,int(current-turn.get("_updated",turn["_started"]))),
+            "calls": int(turn.get("calls",0))}
 
 
 def _clarifications(turn):
@@ -351,12 +405,13 @@ class Console:
         if not thread:
             return {"thread": "", "revision": "", "turns": []}
         revision = "|".join(f"{t['id']}:{t.get('revision', 0)}" for t in thread["turns"])
+        clock = _turn_clock(thread["turns"][-1]) if thread["turns"] else {}
         if since == revision:
-            return {"thread": thread["id"], "revision": revision, "unchanged": True}
+            return {"thread": thread["id"], "revision": revision, "unchanged": True, "clock":clock}
         fields = ("id", "prompt", "model", "status", "phase", "answer", "error", "activities", "thinking", "usage")
-        return {"thread": thread["id"], "revision": revision, "turns": [
+        return {"thread": thread["id"], "revision": revision, "clock":clock, "turns": [
             {**{key: deepcopy(turn.get(key, "" if key == "model" else [])) for key in fields},
-             "revision": turn.get("revision", 0),
+             "revision": turn.get("revision", 0), "clock":_turn_clock(turn),
              "actions": [{k: ("expired" if k == "status" and v == "pending" and turn.get("desk")
                                and proposal["kind"] == "confirm" else v)
                           for k, v in proposal.items() if k not in ("params", "cap", "stamp", "operation_key")}
@@ -405,12 +460,13 @@ class Console:
                 self.threads.popitem(last=False)
             history = _history(thread)
             turn = {"id": secrets.token_urlsafe(16), "prompt": prompt, "status": "running", "phase": "startup", "answer": "",
-                    "error": "", "activities": [], "thinking": [], "actions": [], "calls": 0,
+                    "error": "", "activities": [], "thinking": [], "actions": [], "calls": 0, "_started":time.monotonic(),
                     "token": secrets.token_urlsafe(32), "stop": threading.Event(), "runtime_input": SimpleQueue()}
             if planner:
                 self._proposal(turn,kind="open",target="study_schedule",title=catalog.PAGES["study_schedule"])
                 turn.update(status="done",phase="",token="",answer="选好学科和学习节奏后，我会自动找出课表里的空档。预览确认后，自习会直接写入总览的课程表。")
                 thread["turns"] = [*thread["turns"][-19:], turn]
+                _changed(turn)
                 return self._snapshot(thread)
             turn["model"] = options["model"] if options.get("relay") else ""
             if coach:
@@ -575,6 +631,7 @@ class Console:
             with self.lock:
                 if stopped:
                     kind, answer, error = "stopped", "", ""
+                kind, answer, error = _exam_outcome(turn, kind, answer, error)
                 turn.update(status=kind, answer=answer, error=error, token="")
                 _changed(turn)
                 turn.pop("plans", None)
@@ -711,6 +768,9 @@ class Console:
                 tid=values.get("task_id")
                 plan=turn["plans"].get(tid)
                 if not plan:
+                    for paused_id, result in turn.get("exam_pauses", {}).values():
+                        if tid == paused_id:
+                            return {"groups": [], "paused": True, "message": result["message"]}
                     raise ValueError("未找到已登记任务。")
                 task=plan.get("task")
                 if not task or task.kind!="lecture" or not task.integrated:
@@ -793,6 +853,10 @@ class Console:
             task = plan.get("task")
             if action == "release":
                 workers.pop(worker_id)
+                if getattr(task, "kind", None) == "exam":
+                    paused = _exam_interrupted(turn, plan, "release")
+                    self._activity(turn, paused["message"])
+                    return paused
                 if getattr(task,"span",None):
                     task.finished=False
                     task.reviewing=False
@@ -814,8 +878,18 @@ class Console:
                 _changed(turn)
         try:
             if plan.get("saving"):
-                message = turn["save_coach"](task)
+                try:
+                    message = turn["save_coach"](task)
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.Error) as exc:
+                    if task.kind != "exam":
+                        raise
+                    with self.lock:
+                        paused = _exam_interrupted(turn, plan, "save")
+                        self._activity(turn, paused["message"] + "（" + type(exc).__name__ + "）")
+                    return paused
                 if task.finished:
+                    if getattr(task,"classroom_receipt",""):
+                        self._activity(turn,task.classroom_receipt)
                     self._activity(turn, plan["label"] + " · 已核对并保存")
                     result = {"status": "saved", "message": plan["label"] + "已完成。\n" + message}
                     with self.lock:
@@ -835,6 +909,11 @@ class Console:
                 message="各组精讲已保留，"+("汇总已暂停，请稍后续跑。" if paused else "仅需用原任务编号重试汇总。")
                 self._activity(turn,message)
                 return {"status":"incomplete","message":message,"reason":"paused" if paused else "retry_summary"}
+            if getattr(task, "kind", None) == "exam":
+                with self.lock:
+                    paused = _exam_interrupted(turn, plan, str(values.get("status", "")))
+                    self._activity(turn, paused["message"])
+                return paused
             self._activity(turn, plan["label"] + "未提交完整成果")
             return {"status": "incomplete", "message": plan["label"] + "未通过完整性检查，尚未保存。请核对缺页或工具报错。", "reason": str(values.get("status", "unknown"))}
         finally:
@@ -971,6 +1050,20 @@ class Console:
                     with self.lock:
                         if turn.get("direct_running") or turn.get("planning"):
                             raise ValueError("请等当前操作或资料准备完成。")
+                        if args.get("kind") == "exam" and isinstance(args.get("chapter"), str):
+                            scope = (args["chapter"], "exam")
+                            if saved := turn.get("completed_scopes", {}).get(scope):
+                                return {**saved, "already_completed": True}
+                            if paused := turn.get("exam_pauses", {}).get(scope):
+                                return paused[1]
+                            for tid, pending in turn["plans"].items():
+                                if pending["scope"] == scope:
+                                    candidates = getattr(pending.get("task"), "classroom_candidates", [])
+                                    return {"status": "ready", "task_id": tid, "task": pending["label"],
+                                            "next": "study_worker", "reused": True,
+                                            **({"classroom_candidates": candidates} if candidates else {})}
+                            if any(active["scope"] == scope for active in turn["workers"].values()):
+                                raise ValueError("本章考点聚焦正在运行，请等待保存回执，不要重复派发。")
                         if args.get("kind") == "lecture":
                             turn["lecture_requested"] = True
                         turn["planning"] = True
@@ -1005,10 +1098,14 @@ class Console:
                             raise ValueError("此章节的任务已登记或正在运行，请沿用原任务。")
                         task_id = secrets.token_urlsafe(12)
                         turn["plans"][task_id] = plan
+                        if scope[1:2] != ("exam",):
+                            turn["other_plans"] = True
                         self._activity(turn, plan["label"] + " · " + plan["summary"])
                         task = plan.get("task")
                         converted = [source["conversion"] for source in task.sources.values() if source.get("conversion")] if task else []
                         return {"status": "ready", "task_id": task_id, "task": plan["label"], "next": "study_worker",
+                                **({"classroom_candidates":task.classroom_candidates}
+                                   if getattr(task,"kind",None)=="exam" and getattr(task,"classroom_candidates",None) else {}),
                                 **({"converted_sources": converted} if converted else {})}
             worker_id = args.get("worker_id")
             with self.lock:
@@ -1031,6 +1128,11 @@ class Console:
                     and args.get("source") not in coach.question_indexes):
                 label = plan["label"] if turn.get("desk") else coach.title
                 self._activity(turn, label + " · 正在定位题目和答案页")
+            if name == "coach_read" and getattr(coach, "kind", None) == "exam":
+                src = args.get("source")
+                doc = coach.sources.get(src) if isinstance(src,str) else None
+                if doc and doc.get("kind")=="pdf" and type(args.get("start")) is int:
+                    self._activity(turn, f"正在核对 PDF · {doc['name']} · 从第 {args['start']} 页起，优先复用本机资料")
             with coach.lock, closing(db.connect(coach.db_path)) as conn:
                 result = coach.invoke(name, args, conn)
                 if name == "coach_read" and isinstance(coach, study_coach.Task):
@@ -1042,12 +1144,38 @@ class Console:
             if name in ("coach_read", "coach_stage"):
                 activity = (f"读取 {result['name']} · {args['start']} 起" if name == "coach_read" else
                             f"累计通过核对 {result['total_staged']} 条")
+                if name == "coach_read" and getattr(coach, "kind", None) == "exam":
+                    origins = dict.fromkeys(r["origin"] for r in result["units"] if r.get("origin"))
+                    if origins:
+                        activity += " · " + "、".join(origins)
+                if name == "coach_stage" and result.get("rejected"):
+                    failures = result["rejected"]
+                    detail = catalog.redact(str(failures[0].get("reason") or "请核对原件")).splitlines()[0][:92]
+                    activity += f" · 本批退回 {len(failures)} 条 · {detail}"
                 self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
+            elif name == "coach_list_questions" and getattr(coach, "kind", None) == "exam":
+                # Use the unique coverage, never offset + batch size. A repeated
+                # page or reading out of order must not inflate the progress.
+                total, unread = result["total"], result["unread"]
+                stage = (f"还有 {unread} 题未读" if unread else
+                         "本章原题已读完，待完成考法与成稿核对" if total else "本章暂无原题")
+                label = plan["label"] if turn.get("desk") else coach.title
+                self._activity(turn, f"{label} · 已读原题 {total - unread}/{total} · {stage}")
             elif name == "coach_save_exam_answers":
                 activity = f"已核对 {result['accepted']} 道拟答题 · 还有 {result['remaining']} 道待处理"
+                if result.get("rejected"):
+                    rejected = result["rejected"]
+                    reason = catalog.redact(str(rejected[0].get("reason") or "请核对原题"))[:90]
+                    activity += f" · 退回 {len(rejected)} 道 · {reason}"
                 self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
             elif name == "coach_save_exam_tags":
                 activity = f"已核对 {result['accepted']} 道题的考点标签 · 还有 {result['remaining']} 道待处理"
+                if result.get("skipped"):
+                    activity += f" · 已有标签或已处理 {result['skipped']} 道"
+                if result.get("rejected"):
+                    rejected = result["rejected"]
+                    reason = catalog.redact(str(rejected[0].get("reason") or "请核对原题"))[:90]
+                    activity += f" · 退回 {len(rejected)} 道 · {reason}"
                 self._activity(turn, (plan["label"] + " · " if turn.get("desk") else "") + activity)
             elif name == "review_stage":
                 self._activity(turn, f"自测已提交 {result['covered']} 条，还剩 {result['remaining']} 条")

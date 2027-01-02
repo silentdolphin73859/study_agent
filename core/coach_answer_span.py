@@ -1,5 +1,5 @@
 """Find an unambiguous printed answer boundary without inventing missing text."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import unicodedata
 
@@ -10,6 +10,8 @@ _CHAPTER_ITEM = re.compile(r"^[ \t]*(\d{1,3})[ \t]*[-‐‑‒–—－][ \t]*(\
                            r"(?:[.．、:：)）](?!\d)[ \t]*|[ \t]+|$)")
 _SECTION_ITEM = re.compile(r"^[ \t]*(\d{1,4})[ \t]*[.．、:：)）](?!\d)[ \t]*")
 _SECTION_NUMBER = re.compile(r"^[一二三四五六七八九十\d]+[、.．]\s*")
+_RUNNING_ANSWER = re.compile(r"(?P<left>[·•\-]?\d{1,4})?(?:参考答案(?:及解析)?|习题答案|答案与解析)"
+                             r"(?P<right>[·•\-]?\d{1,4})?")
 _FOOTER = re.compile(r"^\s*[·•]?\s*\d{1,4}\s*[·•]\s*$")
 _EXTRA_SECTION = re.compile(r"^(?:[一二三四五六七八九十\d]+[、.．]\s*)?(?:配比|比较)选择题[：:]?$")
 _VISUAL = re.compile(r"\[(?:原图|原表|[^\]\n]*(?:识别失败|无法识别))[^\]\n]*\]")
@@ -22,10 +24,47 @@ class AnswerSpan:
     text: str
     start: int
     end: int
+    following_item: str = field(default="", repr=False, compare=False)
 
 
 def _plain(line):
     return unicodedata.normalize("NFKC", line).strip().strip("#*【】[] ").strip()
+
+
+def answer_margins(lines):
+    """Recognise folios next to a running answer label, never arbitrary numeric lines."""
+    if not lines:
+        return set()
+    # Do not use NFKC here: a standalone circled subitem is not a folio.
+    nonempty = [i for i, s in enumerate(lines) if s.strip()]
+    def compact(index):
+        return re.sub(r"\s+", "", lines[index]).strip("#*【】[]")
+    skip = set()
+    for edge in (nonempty[:2], nonempty[-2:][::-1]):
+        if not edge:
+            continue
+        first = compact(edge[0])
+        second = compact(edge[1]) if len(edge) > 1 else ""
+        mark = _RUNNING_ANSWER.fullmatch(first)
+        if mark:
+            attached = mark["left"] or mark["right"]
+            if attached:
+                skip.add(edge[0])
+            # OCR can split the printed number onto the following line. A
+            # single extra glyph on the banner sometimes precedes a full folio.
+            if ((not attached and re.fullmatch(r"\d{1,4}", second)) or
+                    (attached and len(attached) == 1 and re.fullmatch(r"\d{3,4}", second))):
+                skip.update(edge)
+        elif re.fullmatch(r"\d{1,4}", first) and _RUNNING_ANSWER.fullmatch(second):
+            skip.update(edge)
+    return skip
+
+
+def without_answer_margins(text):
+    """Compare a contiguous quotation across recognised page furniture only."""
+    lines = text.splitlines()
+    skip = answer_margins(lines)
+    return "\n".join(raw for index, raw in enumerate(lines) if index not in skip)
 
 
 def _heading(line):
@@ -108,22 +147,24 @@ def numbered_span(pages, number, start, end, *, section="", terminal=False, unre
     wanted = int(identity[2] or identity[3])
     section = _heading_key(section)
     current_section = ""
+    lines = {p: text.splitlines() for p, text in pages.items() if p not in unreadable}
+    margins = {p: answer_margins(page) for p, page in lines.items()}
     explicit_answer_area = any(layout.section(line) == ("answers", "")
-                               for page, text in pages.items() if page not in unreadable
-                               for line in text.splitlines())
+                               for p, page in lines.items() for i, line in enumerate(page)
+                               if i not in margins[p])
     in_answers = not explicit_answer_area
     started = None
     last = 0
     body = []
     result = []
 
-    def close(end_of_chapter=False):
+    def close(end_of_chapter=False, following_item=""):
         if end_of_chapter:
             while body and (not body[-1].strip() or _CREDIT.fullmatch(body[-1].strip())):
                 body.pop()
         text = "\n".join(body).strip()
         if text:
-            result.append(AnswerSpan(text, started, last))
+            result.append(AnswerSpan(text, started, last, following_item))
         body.clear()
 
     for page, text in sorted(pages.items()):
@@ -133,7 +174,10 @@ def numbered_span(pages, number, start, end, *, section="", terminal=False, unre
         if page in unreadable:
             current_section = ""
             continue
-        for raw in text.splitlines():
+        for i, raw in enumerate(lines[page]):
+            if i in margins[page]:
+                in_answers = True
+                continue
             heading = _heading(raw)
             mode, kind = layout.section(raw)
             answer_banner = (mode, kind) == ("answers", "")
@@ -152,7 +196,7 @@ def numbered_span(pages, number, start, end, *, section="", terminal=False, unre
                 same_scope = match_chapter == chapter and (not section or section == current_section)
                 is_target = in_answers and same_scope and match_number == wanted and start <= page <= end
                 if started is not None and (match_chapter != chapter or match_number == wanted + 1):
-                    close()
+                    close(following_item=raw.strip())
                     started = None
                 elif started is not None and is_target:
                     return None

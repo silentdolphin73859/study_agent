@@ -8,13 +8,14 @@ import unicodedata
 from urllib.parse import urlparse
 
 from core import console_capabilities as caps
+from core import console_lecture_queries
 
 
 LONG = {"ingest_books", "convert_office"}
 _INGEST_START = {"ingest_courseware", "ingest_pending", "retry_ingest"}
 _CNY_FIELDS = ("est_cost_cny", "cost_cny_max", "estimated_cost_cny", "cost_cny")
 _DOCUMENT_DELETE = {"remove_document", "clear_courseware_summary"}
-_DELETE = _DOCUMENT_DELETE | {"delete_raw", "delete_notes", "delete_mistakes", "clear_bank", "delete_term"}
+_DELETE = _DOCUMENT_DELETE | {"delete_raw", "delete_notes", "delete_mistakes", "clear_bank", "delete_term", "delete_lesson"}
 _DELETE_COMMAND = re.compile(r"^(?:(?:请|麻烦|帮我|为我|给我|现在|直接|立即)[，,\s]*)*"
                              r"(?:[把将][^。！!；;?？\n]{1,160}?)?(?:删除|删掉|移除|清除|清空|删去|删)")
 _NO_DELETE = re.compile(r"不要|别删|不必|不用删|先不|禁止|取消|是否|能否|可否|要不要|如何|怎么|如果|假如|什么意思|吗[。！!\s]*$")
@@ -51,7 +52,41 @@ class DashboardConsole:
             return {row["id"]: (row["title"], row["path"], row["content_hash"], row["updated_at"])
                     for row in conn.execute("SELECT id,title,path,content_hash,updated_at FROM documents")}
 
+    def _authorize_lesson_delete(self, body, prompt):
+        # A calendar row recurs across weeks, and course names can coincide
+        # across teachers or semesters. Match the user's whole target rather
+        # than accepting a title substring or the model's choice of row.
+        request = unicodedata.normalize("NFKC",prompt).strip().rstrip("。!").strip()
+        if _NO_DELETE.search(request) or re.search(r"不删|不许|暂不|保留|撤回|例子|[?;\n]",request):
+            raise ValueError("本轮没有明确删除课表课程的指令。")
+        request = re.sub(r"^(?:(?:请|麻烦|帮我|为我|给我|现在|直接|立即)[,\s]*)+", "", request)
+        verb = r"(?:删除|删掉|移除|清除|删去|删)"
+        context = r"(?:总览(?:的)?)?(?:课程表|课表)(?:中|里|上)?的?"
+        m = (re.fullmatch(r"(?:从"+context+r"\s*)?"+verb+r"\s*(.+)", request)
+             or re.fullmatch(r"(?:把|将)\s*(.+?)\s*"+verb, request))
+        if not m:
+            raise ValueError("请明确指明要删除的课表课程，写出完整课名或课程编号。")
+        target = m.group(1).strip()
+        ident = body["id"]
+        rows = self.d.timetable.lessons()["lessons"]
+        current = next((row for row in rows if row["id"] == ident),None)
+        if not current or current["revision"] != body["revision"]:
+            raise ValueError("这节课已被修改或删除，请重新读取课程表。")
+        if re.fullmatch(r"(?:"+context+r"\s*)?(?:课程|课表项)(?:编号|ID)\s*[:#]?\s*"+str(ident),target,re.I):
+            return
+        title = unicodedata.normalize("NFKC",current["title"]).strip()
+        day = "一二三四五六日"[current["weekday"]-1]
+        weekday = r"(?:每?周|星期)[" + day + ("天" if day=="日" else "") + str(current["weekday"]) + r"]的?"
+        if (not re.search(r"课表|课程|这门课|这节课|周[一二三四五六日天1-7]|星期",request)
+                or not re.fullmatch(r"(?:"+context+r"\s*)?(?:"+weekday+r"\s*)?(?:课程\s*[:]?\s*)?"
+                                    r"[《「“\x22]?"+re.escape(title)+r"[》」”\x22]?(?:这门课|这节课)?",target)):
+            raise ValueError("删除目标与本轮指令不一致。请写明课程表中的完整课程名或课程编号。")
+        if sum(unicodedata.normalize("NFKC",row["title"]).strip()==title for row in rows)!=1:
+            raise ValueError("课表有同名课程，请先核对时间并指定课程编号。")
+
     def _authorize_deletion(self, name, body, turn):
+        if name == "delete_lesson":
+            return self._authorize_lesson_delete(body,turn["prompt"])
         sentence = self._delete_sentence(turn["prompt"])
         if not sentence:
             raise ValueError("请在对话中明确下达删除指令，并写明要删除的当前对象。")
@@ -134,6 +169,9 @@ class DashboardConsole:
         # browser session or forwarding model-controlled HTTP paths.
         handler = object.__new__(self.d.Handler)
         handler.path = path
+        # A first read may build the subject's local index. The initiating
+        # console turn must not be mistaken for a competing background job.
+        handler._console_links_lookup = method == "GET" and path.partition("?")[0] == "/api/knowledge-links"
         handler._json = lambda obj, code=200: setattr(handler, "_response", (code, obj))
         if method == "GET":
             handler._dashboard_get()
@@ -149,11 +187,18 @@ class DashboardConsole:
     def invoke(self, method, path, body, subject):
         with self.d._lock:
             self.same_subject(subject)
+            if method == "GET" and path.partition("?")[0] in console_lecture_queries.ROUTES:
+                lecture = console_lecture_queries.query(self.d, path, self._dispatch)
+                if lecture is not None:
+                    return lecture
+            bank_totals = method == "GET" and path.rstrip("?") == "/api/question-bank"
             if method == "GET" and path.startswith("/api/question-bank"):
                 path += ("&" if "?" in path else "?") + caps.qroute("", {"subject": subject})[1:]
             if method == "GET" and path.split("?", 1)[0] == "/api/timetable":
                 path += ("&" if "?" in path else "?") + "paged=1"
             result = self._dispatch(method, path, body)
+            if bank_totals and isinstance(result,dict) and not result.get("items"):
+                result.update(console_lecture_queries.chapter_counts(self.d, result))
             if path.startswith("/api/ingest/batch/progress") and result.get("batch_id"):
                 self._check_ingest_batch(result)
             return result

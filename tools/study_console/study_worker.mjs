@@ -72,7 +72,10 @@ export async function apply(ctx) {
     } catch (error) {
       exec.signal.throwIfAborted();
       const message = String(error?.message || error).slice(0, 480);
-      if (plan) await bridge({action:'release', worker_id:plan.worker_id, diagnostic:message}, exec.signal).catch(()=>{});
+      if (plan) {
+        const release = await bridge({action:'release',worker_id:plan.worker_id,diagnostic:message},exec.signal).catch(()=>null);
+        if (release?.reason==='paused') return release;
+      }
       if (plan?.phase==='summary') {
         return {status:'incomplete',message:'汇总中断，精讲分组已保留。'+message,reason:'retry_summary'};
       }
@@ -99,9 +102,9 @@ export async function apply(ctx) {
       const vision = await canReadImages(exec);
       const width = Math.max(1, Math.floor(maxWorkers/taskIds.length));
       return Promise.all(taskIds.map(async taskId => {
-        const {groups,paused} = await bridge({action:'split',task_id:taskId},exec.signal);
+        const {groups,paused,message} = await bridge({action:'split',task_id:taskId},exec.signal);
         if(paused) return {task_id:taskId,status:'incomplete',reason:'paused',
-          message:'汇总连续失败，已暂停并保留全部精讲页。停止派发，让用户稍后续跑。'};
+          message:message || '汇总连续失败，已暂停并保留全部精讲页。停止派发，让用户稍后续跑。'};
         const failures = [];
         let next = 0;
         async function lane(){

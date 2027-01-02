@@ -45,6 +45,9 @@ r"""一页拼了多张幻灯片的 PDF：检测 + 切分。
 from __future__ import annotations
 
 import os
+import hashlib
+import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -239,23 +242,122 @@ def needs_split(path: Path) -> bool:
         return False
 
 
-def prepare(path: Path, *, on_split=None):
-    """Prepare one slide per page while keeping the source and page map."""
-    from pymupdf import open as open_pdf
+_MANIFEST_VERSION = 1
 
-    path = Path(path)
+
+def page_map(slides: Path) -> dict[int, tuple[int, int]]:
+    """Logical slide -> (physical PDF page, slot; 0 for a whole page)."""
+    mapping = Path(slides).with_suffix(".pages.tsv")
+    if mapping.is_symlink() or not mapping.is_file():
+        return {}
+    try:
+        lines = mapping.read_text(encoding="utf-8-sig").splitlines()
+        if not lines or lines[0] != "新页号\t原PDF页\t原页内第几格":
+            return {}
+        result = {}
+        for n, row in enumerate(lines[1:],1):
+            number, original, position = row.split("\t")
+            cell = 0 if position == "-" else int(position)
+            if int(number)!=n or int(original)<1 or cell<0:
+                return {}
+            result[n] = int(original), cell
+        return result
+    except (OSError,ValueError):
+        return {}
+
+
+def _digest(path: Path, *, generated=False):
+    with path.open("rb") as stream:
+        if not generated:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        # The PDF writer randomizes /ID on every split. Compare the other
+        # bytes exactly before adopting an old installation without a manifest.
+        size = path.stat().st_size
+        stop = max(0, size-1024)
+        digest = hashlib.sha256()
+        while stop:
+            block = stream.read(min(stop,1024*1024))
+            if not block:
+                raise ValueError("拆页文件变化，请重新选择资料。")
+            digest.update(block)
+            stop -= len(block)
+        trailer = stream.read()
+        trailer = re.sub(rb"/ID\[\s*<[0-9a-fA-F]+>\s*<[0-9a-fA-F]+>\s*\](?=[^/]*startxref)", b"", trailer)
+        digest.update(trailer)
+        return digest.hexdigest()
+
+
+def _sidecar(path: Path) -> Path:
+    return path.with_name("." + path.stem + ".fingerprint.json")
+
+
+def _manifest(path):
+    try:
+        record = path.read_text(encoding="utf-8")
+        info = json.loads(record)
+        if (isinstance(info,dict) and info.get("format")==_MANIFEST_VERSION
+                and type(info.get("slides")) is int and info["slides"]>0
+                and all(re.fullmatch(r"[0-9a-f]{64}", str(info.get(field))) for field in
+                        ("source","pdf","map"))):
+            return info
+    except (OSError,ValueError):
+        pass
+    return {}
+
+
+def _has_generated_map(mapping):
+    if not mapping.is_file() or mapping.is_symlink():
+        return False
+    try:
+        with mapping.open("rb") as f:
+            return f.readline(256).rstrip().decode("utf-8-sig") == "新页号\t原PDF页\t原页内第几格"
+    except (OSError,UnicodeError):
+        return False
+
+
+def original_for(slides):
+    """Only treat an explicitly selected *_slides.pdf as derived when proven."""
+    slides = Path(slides)
+    if slides.stem.endswith("_slides") and slides.suffix.lower()==".pdf":
+        candidate = slides.with_name(slides.stem[:-7]+".pdf")
+        if (candidate.is_file() and not candidate.is_symlink() and
+                (_has_generated_map(slides.with_suffix(".pages.tsv")) or
+                 (not _sidecar(slides).is_symlink() and _manifest(_sidecar(slides))))):
+            return candidate
+    return slides
+
+
+def current(original: Path, slides: Path) -> bool:
+    """Check the complete transformation once more before publishing a lecture."""
+    manifest = _sidecar(slides)
+    mapping = slides.with_suffix(".pages.tsv")
+    with _SPLIT_LOCK:
+        try:
+            if any(p.is_symlink() or not p.is_file() for p in (original, slides, mapping, manifest)):
+                return False
+            previous = _manifest(manifest)
+            return bool(previous and previous["source"]==_digest(original)
+                        and previous["map"]==_digest(mapping) and previous["pdf"]==_digest(slides))
+        except OSError:
+            return False
+
+
+def prepare(path: Path, *, on_split=None):
+    """Prepare a version-checked logical deck, retaining genuine legacy slide versions."""
+    path = original_for(Path(path))
     if path.suffix.lower() != ".pdf" or path.stem.endswith("_slides") or not needs_split(path):
         return path, None
     target = path.with_name(path.stem + "_slides.pdf")
     mapping = target.with_suffix(".pages.tsv")
+    manifest = _sidecar(target)
     with _SPLIT_LOCK:
-        if target.is_symlink():
-            raise ValueError("拆页 PDF 不能使用符号链接。")
-        if target.is_file():
-            with open_pdf(target) as cached:
-                return target, {"slides": len(cached), "status": "reused"}
-        if mapping.is_symlink():
-            raise ValueError("拆页映射不能使用符号链接。")
+        if any(x.is_symlink() for x in (target, mapping, manifest)):
+            raise ValueError("拆页 PDF、映射与版本记录不能使用符号链接。")
+        previous = _manifest(manifest)
+        original_hash = _digest(path)
+        if (previous and previous["source"]==original_hash and target.is_file() and mapping.is_file()
+                and _digest(target)==previous["pdf"] and _digest(mapping)==previous["map"]):
+            return target, {"slides":previous["slides"], "status":"reused"}
         if on_split:
             on_split()
         with TemporaryDirectory(prefix=".slide-split-", dir=path.parent) as work:
@@ -263,6 +365,24 @@ def prepare(path: Path, *, on_split=None):
             result = split(path, staged)
             if not result.get("ok"):
                 raise ValueError(result.get("reason") or "PDF 拆页未完成。")
-            os.replace(staged.with_suffix(".pages.tsv"), mapping)
-            os.replace(staged, target)
-        return target, {"slides": result["slides"], "status": "split"}
+            if _digest(path) != original_hash:
+                raise ValueError("原件在拆页期间被更新，请重试。")
+            staged_map = staged.with_suffix(".pages.tsv")
+            # Do not replace an unchanged PDF: saved citations and checkpoints
+            # still use the original (size, mtime_ns) tuple on existing libraries.
+            same_pdf = target.is_file() and _digest(target, generated=True)==_digest(staged, generated=True)
+            same_map = mapping.is_file() and _digest(mapping)==_digest(staged_map)
+            if not previous and not _has_generated_map(mapping) and (
+                    target.exists() and not same_pdf or mapping.exists() and not same_map):
+                raise ValueError("同名拆页文件不是本看板可核对的副本，请先保存或改名。")
+            info = dict(format=_MANIFEST_VERSION, source=original_hash, slides=result["slides"],
+                        pdf=_digest(target if same_pdf else staged), map=_digest(staged_map))
+            pending = Path(work)/manifest.name
+            pending.write_text(json.dumps(info,sort_keys=True),encoding="utf-8")
+            if not same_map:
+                os.replace(staged_map,mapping)
+            if not same_pdf:
+                os.replace(staged,target)
+            # Always publish the fingerprint last. A partial swap is rechecked.
+            os.replace(pending,manifest)
+        return target, {"slides":result["slides"],"status":"reused" if same_pdf else "split"}

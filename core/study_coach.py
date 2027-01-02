@@ -13,10 +13,11 @@ from threading import RLock
 
 import numpy as np
 
+from core import workbook_appendix
 from core import (coach_answer_span, coach_exam_answers, coach_question_audit, coach_question_pages, coach_workbook, config, crop_guard, db,
                   embed, extract, figures, ingest, multippt, question_bank, workbook_gate)
 from core.chunk import _hard_split_oversized
-from core import prompt_settings, lecture_groups
+from core import prompt_settings, lecture_groups, lecture_map
 
 KINDS = {"lecture": "课件精讲", "questions": "摘取原题与答案", "terms": "重点名词",
          "exam": "考点聚焦", "selftest": "章节自测"}
@@ -67,11 +68,15 @@ _PAGE_TOOLS = {
     "coach_picture": ("查看已读取的 PDF 或 PPTX 页图，用于核对课件图表、定位题干或答案的图表裁片",
                       {"source": {"type":"string"}, "page": {"type":"integer", "minimum":1}}, ("source","page")),
     "coach_exam_method": ("读取 Personal Study Coach 的备考与考点研判参考", {}, ()),
-    "coach_stage": ("提交一批草稿条目。字段以运行说明为准，先读对应原始材料",
+    "coach_stage": ("提交一批可保存的成稿条目，禁用测试和占位内容。字段以运行说明为准，先读对应原始材料",
                     {"items": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 20}},
                     ("items",)),
     "coach_finish": ("标记全部条目已提交并核对。摘题任务必须提交所读原件的覆盖清单",
-                     {"coverage": {"type": "array", "items": {"type": "object", "properties": {
+                     {"classroom_use":{"type":"array","maxItems":4,
+                        "description":"仅考点聚焦有课堂候选时，列出影响同级排序的候选编号与成稿序号。未影响则填 []",
+                        "items":{"type":"object","properties":{"hint":{"type":"integer","minimum":1,"maximum":4},
+                                 "section":{"type":"integer","minimum":1}},"required":["hint","section"],"additionalProperties":False}},
+                      "coverage": {"type": "array", "items": {"type": "object", "properties": {
                          "source": {"type": "string"},
                          "ranges": {"type": "array", "items": {"type": "object", "properties": {
                              "start": {"type": "integer", "minimum": 1}, "end": {"type": "integer", "minimum": 1}},
@@ -284,17 +289,26 @@ _TASK_TEMPLATE = "使用 Personal Study Coach 为《{chapter}》生成 {feature}
 _LECTURE_PROMPT = """按页对照原图精讲。读者已经看得见课件。先找出读者只看原页最难自己连起来的两个知识点，开头一两句直接讲清它们怎样联系、为什么能推出这个结果。可从前一页的条件引出本页的变化，或指出两个相似概念在哪个条件下产生不同结果。不要用目录、问题、课件复述或答案清单开场。
 例如课件已写“大分子先洗脱，小分子后洗脱”，开头可写“在没有吸附干扰时，小分子能进入更多凝胶孔，在孔里停留得更久。大分子可进入的孔少，反而先随流动相流出。”无需再抄定义、逐项描述图面、设问自答。
 每页只讲新增加的理解。简单页一句承接即可，常规页用一个短段；难页可用几步把因果、推导或判别依据讲透，保留影响结论的条件、图中证据和例外。公式指出变量怎样影响结果，图表解释差异从何而来。不要为压缩篇幅省略关键一步。与上页重复的内容只点明变化。确有增益的次要例子、延伸推导或拓展放在正文末尾，统一用独立一行的 Markdown 二级标题「## 补充」分隔；没有就省略。读者不展开补充也能理解主线。
+标题、正文、图注各自核对主语和作用条件，一个分类标题不能把不同机制强行串成同一条。医学资料中的旧版临床处置和禁忌需区分课程口径与现行实践。只讲有依据的机制和适用前提，不拟操作步骤、用药建议或绝对疗效。跨页有冲突时分别注明原页和未决差异，禁止把未经核实的推断写入标题或复习要点。
 对课件和教材没有直接给出、但可由已知内容推出的结论，标为「推导」或「拓展解释」，逐步呈现读者可以复核的前提、依据、中间步骤和结论。证据不足或存在例外时说清适用范围和不确定处。不能只重复幻灯片、罗列结论、用「显而易见」跳过关键步骤，或将推导出的表述归为教材原话。引用本课件其他页面的知识点时，按已读取的课件原页编号在相应句旁注明「课件第 12 页」这样的明确页码，多页分列。不要只写“上文”“前面讲过”，不要将教材、习题集或其他课件的页码当成本课件页码。标题中的公式请用单个美元符号成对包围。每写完 1–3 节就提交这批，然后继续。"""
-_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。先用一两句话串起整份课件的主线。跨页合并同一原理，把最有用的因果关系、判断条件和关键区别放在前面。按主题提炼少量能帮助回忆的具体线索，如结构如何影响作用、机制如何决定用途、条件改变会怎样影响结果。必要时用短对照表。不要逐页复述、罗列所有定义或重复出题。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。每条要点、每行表格和独立公式旁都要写对应的本课件原页，如「课件第 12 页」。多页依据分别注明，逐条核对页码与实际讲解内容，不能只在末尾列出引用。教材页码另标「教材印刷页」，不得编造无法核实的页码。"""
-_EXAM_PROMPT = """先完成题库拟答阶段，再读取并分析题库里的实际题目及选定材料。区分原文答案、AI 参考答案和无法可靠拟答的题。AI 参考答案用于理解解法和所考知识，引用时标「AI 参考答案」，考试范围、题目频次和教师要求应依据实际资料。按本次考试范围、独立历年卷、作业和课堂测验分类，给出 P0/P1/P2、代表题型、依据和训练方式。未指定考试范围、缺少历年真题或存在无法拟答的题时交代样本局限，样本频次与推断分列，不编概率。"""
-_EXAM_ANSWERS_PROMPT = """调用 coach_sources 后，先用 coach_exam_answer_batch 领取本章没有原文或现存 AI 参考答案的原题。逐题按题干、选项、所附数据和可核对的课程资料拟写参考答案。选择题给选项及依据，计算题给公式、关键步骤及有单位的结果，主观题按问给答题要点。保留限定条件，只讨论题面中的学科知识。将整批用 coach_save_exam_answers 提交，逐题提供原 id、solvable=true、answer（最多 700 字）及 0 到 1 之间且大于 0 的 confidence。有必要的图表、公式或选项无法确认时，填 solvable=false 和具体缺失的 reason。核对每批工具反馈并修正拒收，继续领取下一批，直到工具显示 remaining=0，再用 coach_list_questions 按次序读取题库，开始考点研判。"""
-_EXAM_TAGS_PROMPT = """读取原题时，为 needs_exam_tag=true 的题确定最主要的具体考法。结合题干与可信答案，以本章考点研判中的同一知识结构命名。相同考法尽量复用 tag_labels 中已有标签或本轮先前提交的名称，避免同义标签和仅按题型命名。每个标签须为 4–10 字、包含中文、无标点与题号，例如「受体竞争拮抗」「清除率计算」「静息电位形成」。用 coach_save_exam_tags 分批提交原 id 和 tag。题意不足以确认考查对象时给具体 reason。逐页读取并处理，直到 remaining_tags=0 或标签提交返回 remaining=0。复习者可以按这些考点和题型筛选原题。"""
+_LECTURE_MEMORY_PROMPT = """每份课件的全部页面讲解完成后，另写一节「记忆清单」，放在这份课件精讲末尾。先用一两句话串起整份课件的主线。汇总前按对象逐一核对各页正文，遇到矛盾、未注明条件的临床处置、单页图示无法确认的亚型，不纳入记忆结论。跨页合并同一原理，把最有用的因果关系、判断条件和关键区别放在前面。按主题提炼少量能帮助回忆的具体线索，如结构如何影响作用、机制如何决定用途、条件改变会怎样影响结果。必要时用短对照表。不要逐页复述、罗列所有定义或重复出题。只选择本份课件讲到且有依据的内容，重要术语和条件写完整。每条要点、每行表格和独立公式旁都要写对应的本课件原页，如「课件第 12 页」。多页依据分别注明，逐条核对页码与实际讲解内容，不能只在末尾列出引用。教材页码另标「教材印刷页」，不得编造无法核实的页码。"""
+_EXAM_PROMPT = """先完成题库拟答阶段，再读取并分析题库里的实际题目及选定材料。区分原文答案、AI 参考答案和无法可靠拟答的题。题目带 source_alerts 时，应先查其原件对应页。不能将 OCR 疑点推断成原书错误，无法核实的细节不复制成考点结论。AI 参考答案仅辅助理解所考知识，不能据拟答认定某一选项、考点结论或考试优先级，引用时标「AI 参考答案」，考试范围、题目频次和教师要求应依据实际资料。按本次考试范围、独立历年卷、作业和课堂测验分类，给出 P0/P1/P2、代表题型、依据和训练方式。未指定考试范围、缺少历年真题或存在无法拟答的题时交代样本局限，样本频次与推断分列，不编概率。"""
+_EXAM_ANSWERS_PROMPT = """调用 coach_sources 后，先用 coach_exam_answer_batch 领取本章没有原文或现存 AI 参考答案的原题。逐题按题干、选项、所附数据和可核对的课程资料拟写参考答案。选择题须依据 printed_section 与 choice_mode 核对单选或多选。拟答首行只写「答案：D」或「答案：ACD」，下一行给依据。多选逐项核查，切勿仅给一个最明显的选项。若多个选项接近，尤其需查验完整因果链中的方向、适用范围、主要与次要机制等区别。无法确定单多选且不同选择会影响答案，或两个选项无法可靠区分时，须先核对原题页和对应教材，仍无把握填 solvable=false 与具体原因。不得冒充教材或原书标准答案。计算题给公式、关键步骤及有单位的结果，主观题按问给答题要点。保留限定条件，只讨论题面中的学科知识。将整批用 coach_save_exam_answers 提交，逐题提供原 id、solvable=true、answer（最多 700 字）及 0 到 1 之间且大于 0 的 confidence。有必要的图表、公式或选项无法确认时，填 solvable=false 和具体缺失的 reason。核对每批工具反馈并修正拒收，继续领取下一批，直到工具显示 remaining=0，再用 coach_list_questions 按次序读取题库，开始考点研判。"""
+_EXAM_TAGS_PROMPT = """读取原题时，为 needs_exam_tag=true 的题确定最主要的具体考法。结合题干与可信答案，以本章考点研判中的同一知识结构命名。相同考法尽量复用 tag_labels 中已有标签或本轮先前提交的名称，避免同义标签和仅按题型命名。每个标签须为 4–10 字、包含中文、无标点与题号，例如「受体竞争拮抗」「清除率计算」「静息电位形成」。用 coach_save_exam_tags 分批提交，id 优先填已读题目的短编号 tag_id（也可填原 id），tag 填考法。允许保留 α、β 等学科术语。若退回，按反馈中的 pending_read 核对尚未通过的题并只修正这些题；未读的继续分页读取。不要重复提交已通过的标签。题意不足以确认考查对象时给具体 reason。逐页读取并处理，直到 remaining_tags=0 或标签提交返回 remaining=0。复习者可以按这些考点和题型筛选原题。"""
 _SELFTEST_PROMPT = "编写 5–8 道本章回忆、自解或变式题，覆盖关键条件、易错点或计算。题目与参考答案分开保存，交互先作答再显示自检标准。以验证过的课程资料为基础，明确自编题。"
 _WORKBOOK_KNOWN_PROMPT = "只处理已选的习题集原件 f1。按原书习题页、答案页、题号清单分阶段逐题摘录。"
 _WORKBOOK_DETECTED_PROMPT = (
     "只处理已选的习题集原件 f1。沿定位给出的候选页核对原书章节和题型，"
     "用原书题号检索选定原件内可能单列的附录答案，核对实际页图。"
     "只有确定题答对应时才入库答案；逐题核对题号及跨页续题。"
+    "原书末尾参考答案可能在另一章后、从半页开始。必须读取定位为 answers 的全部页，按原书章、题型小节及小节内数字题号逐一核对，"
+    "不得跨章或跨题型套用相同题号。number 只填本小节实际数字，不拼接小节名称。"
+    "若定位返回 appendix_pairs，连续成组且锚点唯一的题由本地核对原文并配答案。"
+    "这部分仍须核对页码并写入 coverage，可省去誊抄已绑定的答案，若本地无匹配则完整摘录。不要启动考点聚焦补原书答案。"
+    "清单中 can_use_original=true 的题目，读完题答页并逐题核对无缺漏后，优先按清单 id 用简式提交，"
+    "每项仅填 source、source_item_id、use_original=true，不重复誊抄。原件有图或识别异常改走普通完整提交。"
+    "出现 source_alerts 时回查对应原图。对字母下标、离子符号和相同选项尤须谨慎，不自行补符号或当成原卷印错。"
+    "有原图转录入口的按原图并保留证据；若只能保留识别稿，应照录并提示查看原件，不漏题、不凭空更正。"
 )
 
 
@@ -341,6 +355,9 @@ def desk_plan(conn, args):
         # Turn state already belongs to one subject. Compare normalized files,
         # not transient f1/f2 identifiers, reference books or input order.
         decks = [s for s in task.sources.values() if s["category"] == "课件"]
+        # desk_plan runs outside the console-wide worker lock. Materialize the
+        # text layer here, once, so reading a large deck cannot block progress.
+        lecture_groups.groups(task)
         scope += (tuple(sorted(s["file"] for s in decks)),)
         label += " · " + "、".join(s["name"] for s in decks)
     if workbook:
@@ -386,9 +403,12 @@ def discover(conn, args):
 
 
 def _chapter_rows(conn, chapter):
+    from . import textbook
+
     ident, no = (int(part) for part in chapter.split(":", 1))
-    return [dict(row) for row in conn.execute(
+    cursor = conn.execute(
         "SELECT id, text, source_ref, heading_path FROM chunks WHERE doc_id=? ORDER BY ord,id", (ident,))
+    return [dict(row) for row in textbook.indexed_rows(conn, ident, cursor)
         if any((heading := question_bank._chapter_heading(part)) and heading[0] == no
                for part in (row["heading_path"] or "").split(">")[1:])]
 
@@ -407,6 +427,30 @@ def point_id(section):
     return "coach-" + db.sha256_text(_json(identity))[:32]
 
 
+def _reader_source_states(sections, versions, raw_dir=None):
+    """Probe each local source once. Never persist a receiving board's file state."""
+    for section in sections:
+        for ref in [section.get("slide"), *(section.get("refs") or [])]:
+            if not isinstance(ref, dict):
+                continue
+            ref.pop("reader_source", None)
+            name = ref.get("file")
+            if not isinstance(name, str) or not name:
+                continue
+            if ref is not section.get("slide") and ref.get("kind") not in ("pdf", "pptx"):
+                continue
+            if name not in versions:
+                try:
+                    path = raw_path(name, raw_dir)
+                    versions[name] = (":".join(map(str, _version(path)))
+                                      if path.suffix.casefold() in {".pdf", ".pptx"} else "unsupported")
+                except (ValueError, OSError, RuntimeError):
+                    versions[name] = "missing"
+            actual = versions[name]
+            ref["reader_source"] = (actual if actual in {"missing", "unsupported"} else
+                                    "ready" if actual == ref.get("version") else "changed")
+
+
 def library(conn, chapter="", *, document_id=0, reader=False, lecture_only=False):
     if not db_has_outputs(conn):
         return {"outputs": []}
@@ -417,10 +461,13 @@ def library(conn, chapter="", *, document_id=0, reader=False, lecture_only=False
         chapter = target["chapter"]
     if chapter:
         outputs = []
+        versions = {}
         for row in conn.execute("SELECT chapter,kind,title,payload,document_id FROM study_coach_outputs "
                                 "WHERE chapter=? ORDER BY kind", (chapter,)):
             output = dict(row)
             sections = json.loads(output.pop("payload"))
+            if reader:
+                _reader_source_states(sections, versions)
             output["sections"] = [dict(section, point_id=point_id(section)) for section in sections] if reader else sections
             outputs.append(output)
         return {"outputs": outputs}
@@ -605,11 +652,15 @@ class Task:
             self.book_rows,self.book_guide=lecture_groups.book_index(conn,self.chapter,self.book_rows)
         self.book_stamp = [(r["id"], db.sha256_text(r["text"])) for r in self.book_rows]
         self.pages = {}
+        self.scan_origins = {}
         self.opened = set()
         self.read_offsets = {}
         self.require_question_coverage = False
         self.question_coverage = None
         self.question_indexes = {}
+        self.appendix_pairs = {}
+        self.verified_items = {}
+        self.printed_choices = {}
         self.question_candidates = {}
         self.question_printed = {}
         self.question_number_gaps = {}
@@ -645,6 +696,8 @@ class Task:
                 path, conversion = prepare_original(rel)
                 kind = extract.detect_kind(path)
             if kind == "pdf" and category == "课件":
+                path = multippt.original_for(path)
+                rel = path.relative_to(self.raw_dir).as_posix()
                 path, split_info = multippt.prepare(path)
                 if split_info:
                     conversion = {**split_info, "layout": "multi_slide",
@@ -663,6 +716,18 @@ class Task:
         if self.kind == "questions" and len(self.sources) == 1:
             raise ValueError("教材原件暂不可读，请选择一份课件或考试资料原件。")
 
+        self.classroom_hint = ""
+        self.classroom_candidates = []
+        self.classroom_receipt = ""
+        if self.kind in ("exam","selftest"):
+            prior = conn.execute("SELECT payload FROM study_coach_outputs WHERE chapter=? AND kind='lecture'",
+                                 (self.chapter,)).fetchone() if db_has_outputs(conn) else None
+            try:
+                prior_rows = json.loads(prior[0]) if prior else []
+            except (TypeError,ValueError):
+                prior_rows = []
+            self.classroom_hint = lecture_map.chapter_hint(self,prior_rows)
+
     def prompt(self, *, native=False):
         directives = {
             "lecture": _LECTURE_PROMPT,
@@ -673,7 +738,7 @@ class Task:
         }
         prompt_id, instructions = f"coach_{self.kind}", directives[self.kind]
         schema = (
-            '字段 source（book_original 或原件 f编号）、start/end（PDF页或幻灯片/段序，end 可省略）、number、type（choice/blank/definition/short/written/calculation/judgment/case/other）、stem（逐字）、options（逐字数组，保留原书 A/B/C 等标号）、answer（完整原文，可空）、answer_start/answer_end（含所有续页）、answer_quote（含对应题号和整段原文，抄到下一题号之前）。原题的公式先保持源文原样。'
+            '字段 source（book_original 或原件 f编号）、start/end（PDF页或幻灯片/段序，end 可省略）、number、type（choice/blank/definition/short/written/calculation/judgment/case/other）、stem（逐字）、options（逐字数组，保留原书 A/B/C 等标号）、answer（完整原文，可空）、answer_start/answer_end（含所有续页）、answer_quote（含对应题号和整段原文，抄到下一题号之前）。原题的公式先保持源文原样。题型标题为问答题且不属长篇论述时统一归 short，综合论述题归 written。保留印刷小节类型，不把多选改为单选。'
             if self.kind == "questions" else
             '每条字段 title（小节标题）、body（Markdown）、refs（数组，每项 source/start/end，end可省略）。'
             + (' 自测每条另外设置 answer（Markdown答案和自检标准）。' if self.kind == "selftest" else '')
@@ -714,6 +779,34 @@ class Task:
         if self.kind == "exam":
             schema += "\n" + prompt_settings.get("coach_exam_answers", _EXAM_ANSWERS_PROMPT)
             schema += "\n" + prompt_settings.get("coach_exam_tags", _EXAM_TAGS_PROMPT)
+            schema += ("\ncoach_stage 每条均立即进入最终成稿，不能当草稿区，禁止提交测试或占位。"
+                       "按 next_unread_offset 逐批读完本章原题，直到 unread=0，已有标签不必重新生成。"
+                       "按源文件和物理页合并需要核对的 source_alerts 及其他疑点，同页原图核对一次即可。"
+                       "先 coach_read 读对应原件，再用同一 source、页号 coach_picture。book 是教材切块，不能当原图；"
+                       "教材图须定位 book_original 物理页，习题用实际对应的 f 编号。不要逐页翻看无关图片。"
+                       "只将已读取的资料页段写入 refs。专业符号无法确认时明确留疑，不能猜测。"
+                       "先按考法合并，写完 2–3 节成稿就提交，集中写条件、差异和最有价值的题号证据，不逐题复述。"
+                       "开篇直接列最值得复习的两三个区别，再交代证据范围。每个重点先用一两句写清怎么考、容易混在哪里，"
+                       "再列必要的题号与出处。全章样本限制写一次即可。工具名、接口字段、任务过程和覆盖计数只放回执。"
+                       "不要将 remaining=0、solvable=false 等工具字段放进成稿。"
+                       "若课堂页与考点仅有相同名词，或不能支持该辨析，明确不采用该候选。"
+                       "先看题库已有标签，为本章归纳少数可复用的考法名称，再给未标注的题贴标签。"
+                       "同一机制或鉴别点沿用同一名称，题面对象不同但考法相同不拆成多个近义词。"
+                       "不要把术语、亚型或作用方向确实不同的题强行合并。"
+                       "每节直接写清考法、真实原题依据和关键辨析。仅有题目标签不算完成，"
+                       "退回条目须改为成稿再提交。coach_finish 会将本轮成稿整组替换原来的考点聚焦。")
+        if self.kind == "selftest":
+            schema += ("\n优先考可迁移的机制、因果、概念辨析、判断条件与解法。依据考纲、题库和可信课堂强调选题。"
+                       "不得考目录、背景统计、人物奖项、行业史或原例题中的序号、专属数字和代入结果。"
+                       "病例与变式题给足必要数据，不依赖缺失图表。专业阈值、公式常数和结构位点须有出处，"
+                       "交代对象、条件和适用单位。题干不泄答，独立可答，能在所标出处核实。")
+        if self.kind in ("exam","selftest"):
+            schema += getattr(self,"classroom_hint","")
+        if self.kind == "exam" and getattr(self,"classroom_candidates",None):
+            schema += ("\n本次有课堂候选，编号见 coach_sources 的 classroom_candidates。只比较有题库依据的同级重点。"
+                       "coach_finish 交 classroom_use 数组，例 [{\"hint\":1,\"section\":2}] 表示第一条候选使"
+                       "第 2 节成稿的考点在同级优先，单一候选只记一节。若无影响，交 []。"
+                       "只在回执中报告取舍，不在共享讲义中暴露私人录音信息。")
         if native and self.kind == "exam":
             schema += ' 按 Skill 指引调用 coach_exam_method 读取参考方法，调用 coach_list_questions 核对题库。'
         task = prompt_settings.render("coach_task", _TASK_TEMPLATE, chapter=self.title,
@@ -760,17 +853,31 @@ class Task:
         if _version(path) != source["version"]:
             raise ValueError("原件已变化，请重新启动本章任务。")
         cache = self.pages.setdefault(key, {})
+        if key in getattr(self,"deck_maps",{}):
+            return len(cache) if source["kind"] in ("pdf","pptx") else max(cache, default=0)
         if source["kind"] == "pdf":
             import pymupdf
+            scans = {}
             with pymupdf.open(path) as document:
                 total = len(document)
                 for page in range(start, min(stop, total) + 1):
                     if page not in cache:
                         text = document[page - 1].get_text(sort=True)
                         if len(text.strip()) < 20 and not self.visual_deck(key) and not (key=="book_original" and self.kind=="lecture"):
+                            if self.kind == "exam":
+                                scans[page] = text.strip()
+                                continue
                             ocr = extract.ocr_pdf_pages(path, [page])
                             text += "\n" + "\n".join(b.text for b in ocr.blocks)
                         cache[page] = text.strip()
+            if scans:
+                found = coach_question_pages.exam_scan_text(path, source["version"], scans, db_path=self.db_path)
+                if _version(path) != source["version"]:
+                    raise ValueError("原件已变化，请重新启动本章任务。")
+                for page, (text, origin) in found.items():
+                    native = scans[page]
+                    cache[page] = (native + "\n" + text).strip() if native and native not in text else text.strip()
+                    self.scan_origins[key, page] = origin
             return total
         if not cache:
             parsed = extract.extract(path)
@@ -816,9 +923,21 @@ class Task:
                     bounds = (min(pages), max(pages))
                 self.question_candidates[key] = index.candidates(chapter, title, bounds)
             self.question_indexes[key] = index
+            self.printed_choices[key] = workbook_appendix.printed_choices(index.text)
+            if (self.workbook and not self._registered_workbook and key == "f1" and index.answer_chapters):
+                self.appendix_pairs[key] = workbook_appendix.pairs(index,chapter,self.workbook["chapter"]["questions"])
+                self.verified_items[key] = workbook_appendix.verified_items(
+                    index, chapter, self.workbook["chapter"]["questions"], self.appendix_pairs[key])
             gaps = self.question_number_gaps[key] = []
             self.question_printed[key] = ({} if self._registered_workbook else
                                           coach_question_audit.inventory(index, self.question_candidates[key], chapter, gaps))
+            for anchor, pair in self.appendix_pairs.get(key,{}).items():
+                self.question_printed[key].setdefault(anchor, {
+                    "id":f"{anchor[0]}:{anchor[1]}", "page":anchor[0],
+                    "number":str(pair["number"]), "section":pair["section"],
+                    "type":"choice" if "选择" in pair["section"] else "written",
+                    "excerpt":pair["stem"][:140],"source_item":None,
+                })
             for gap in gaps:
                 self.question_candidates[key].setdefault(gap["page"], set()).add("number_gap")
             self.pages[key] = index.text
@@ -828,6 +947,13 @@ class Task:
         result = {"source": key, "total": max(index.text, default=0), "candidate_units": len(candidates),
                 "basis": index.origin, "ranges": windows[offset:offset+40],
                 "next_offset": offset + 40 if offset + 40 < len(windows) else None}
+        if self.appendix_pairs.get(key):
+            by_section = {}
+            for row in self.appendix_pairs[key].values():
+                by_section[row["section"]] = by_section.get(row["section"],0) + 1
+            result.update(appendix_pairs=by_section,
+                          exact_items=len(self.verified_items.get(key,{})),
+                          appendix_note="按原件读取全部题答页并提交覆盖清单。清单中 can_use_original=true 的题目，核对后用 {source,source_item_id,use_original:true} 提交，可避免改写原文。其余逐题照录，题号仅填小节内数字。")
         if self.workbook:
             result.update(original_chapter=self.workbook["chapter"]["number"], numbering=self.workbook["numbering"],
                           sections=self.workbook["chapter"]["sections"], target=self.title)
@@ -875,6 +1001,11 @@ class Task:
         matching = [(row, coach_question_audit.resolve(index, entries, row)) for row in rows
                     if row["doc_id"] in source_ids and row.get("coach_refs") and row["coach_refs"][0].get("file") == relative]
         registered = {anchor for _, anchor in matching if anchor in entries}
+        # Older imported questions can identify the printed item without
+        # proving that the current worker has reviewed its source/answer pages.
+        if getattr(index, "numbered_pages", None):
+            registered.update(anchor for row in rows if row["doc_id"] in source_ids
+                              and (anchor := coach_question_audit.legacy_numbered_anchor(index, entries, row)))
         pending_pages = {entry["page"] for anchor, entry in entries.items() if anchor not in registered}
         reached = {page for row, anchor in matching if anchor in registered
                    for ref in (*row["coach_refs"], *(row.get("coach_answer_refs") or ()))
@@ -906,6 +1037,14 @@ class Task:
                   and item["coach_refs"][0]["source"] == key}
         missing = [{k: v for k, v in entry.items() if k != "source_item"}
                    for anchor, entry in sorted(entries.items()) if anchor not in registered and anchor not in staged]
+        ready_ids = {entries[pos]["id"]:workbook_appendix.symbol_warnings(
+                         dict(original,coach_anchor=pos,answer=self.appendix_pairs.get(key,{}).get(pos,{}).get("answer")))
+                     for pos,original in self.verified_items.get(key,{}).items() if pos in entries}
+        for entry in missing:
+            if entry["id"] in ready_ids:
+                entry["can_use_original"] = True
+                if alerts := ready_ids[entry["id"]]:
+                    entry["source_alerts"] = alerts
         missing_pages = {entry["page"] for entry in missing}
         pending = {page: roles for page, roles in self.question_candidates[key].items()
                    if (page not in self.question_reviewed[key] and roles != {"boundary"})
@@ -977,6 +1116,8 @@ class Task:
                     break
                 row["text"] = part
                 self.read_offsets.pop(location, None)
+            if self.kind == "exam" and location in getattr(self, "scan_origins", {}):
+                row["origin"] = self.scan_origins[location]
             self.opened.add(location)
         next_page = rows[-1]["unit"] if next_offset else start + len(rows)
         if candidates is not None and not next_offset:
@@ -1008,6 +1149,9 @@ class Task:
             hits = matching((page, self.pages[key][page]) for page in sorted(self.question_candidates[key]))
         elif key == "book":
             hits = matching((i, r["text"]) for i, r in enumerate(self.book_rows, 1))
+        elif key in getattr(self,"deck_maps",{}):
+            self._file_pages(key, 1, 1)  # reject a stale source before reusing its map
+            hits = matching(sorted(self.pages[key].items()))
         elif source["kind"] == "pdf":
             import pymupdf
             if _version(source["path"]) != source["version"]:
@@ -1059,6 +1203,12 @@ class Task:
 
     def _verify_answer_complete(self, key, number, ref, part, answer, raw_quote, crops):
         start, end = ref["start"], ref["end"]
+        index = self.question_indexes.get(key)
+        if (not part and answer and start == end and getattr(index, "numbered_pages", None)
+                and not coach_answer_span.needs_image(answer)
+                and coach_question_audit.exact_group_answer(
+                    index, start, number, answer, raw_quote, self._original_chapter()[0])):
+            return {"mode": "numbered_span", "start": start, "end": end}
         span = self._answer_span(key, number, start, end, part)
         reference_pages = bool(part and self.workbook["numbering"] == "chapter")
         quoted = coach_answer_span.quoted_answer(raw_quote, number, reference_pages=reference_pages) if number else raw_quote
@@ -1070,6 +1220,13 @@ class Task:
                 raise ValueError(f"原书答案续至第 {span.end} 页，请继续核对并在 answer_end 中包含该页。")
             full_text = coach_answer_span.answer_text(span, reference_pages=reference_pages)
             source = _quote(coach_answer_span.without_image_markers(full_text))
+            # Image evidence can correct OCR, but cannot validate an answer that
+            # also quotes the independently identified start of the next item.
+            following = _quote(span.following_item)
+            if following and submitted and (
+                    (len(following) >= 8 and following[:32] in submitted and following[:32] not in source)
+                    or (source and submitted.startswith(source + following[:8]))):
+                raise ValueError("答案包含下一题的题号或正文，请在下一题起始处停止，并核对答案页码。")
             if submitted == source and not coach_answer_span.needs_image(full_text):
                 return {"mode": "numbered_span", "start": span.start, "end": span.end}
             if answer and submitted != source and (submitted in source or len(submitted) * 4 < len(source) * 3):
@@ -1081,6 +1238,19 @@ class Task:
         raise ValueError("无法从文字确认整段答案。请核对原图，在 answer_figures 保存每页包含完整答案的裁片。")
 
     def _original(self, item):
+        if item.get("use_original") is True:
+            key = item.get("source")
+            if set(item)!={"source","source_item_id","use_original"} or not isinstance(key,str):
+                raise ValueError("引用已核对原题时只填 source、source_item_id 和 use_original=true。")
+            anchor = next((a for a,entry in self.question_printed.get(key,{}).items()
+                           if entry["id"]==item.get("source_item_id")),None)
+            original = self.verified_items.get(key,{}).get(anchor)
+            if not original:
+                raise ValueError("原文选项、题干或题号需要逐项核对，请按普通格式完整提交。")
+            checked = self._original(dict(original,source=key,source_item_id=item["source_item_id"]))
+            if not self._bind_appendix(key,checked):
+                raise ValueError("原文答案需要逐项核对，请按普通格式完整提交。")
+            return checked
         key, start = item.get("source"), item.get("start")
         if key == "book":
             raise ValueError("本任务只能把所选原文件的原题写入题库。")
@@ -1128,7 +1298,8 @@ class Task:
                 answer_crops = self._crops(item.get("answer_figures"), key, answer_start, answer_end) + answer_evidence
             raw_quote = ""
             if answer:
-                source_answer = _quote("".join(self.pages[key].get(i, "") for i in range(answer_start, answer_end+1)))
+                originals = [self.pages[key].get(i, "") for i in range(answer_start, answer_end+1)]
+                source_answer = _quote("".join(originals))
                 raw_quote = _bounded_text(item.get("answer_quote"), 25000)
                 quote = _quote(raw_quote)
                 printed_number = re.escape(unicodedata.normalize("NFKC", number))
@@ -1143,6 +1314,10 @@ class Task:
                 if kind in _PROSE_ANSWERS and visual:
                     shares_text = (_quote(coach_answer_span.without_image_markers(answer))
                                    in _quote(coach_answer_span.without_image_markers(raw_quote)))
+                if kind in _PROSE_ANSWERS and answer_start < answer_end and quote not in source_answer:
+                    # A prose answer may continue under a printed page number.
+                    # Use the same metadata filter as the numbered span check below.
+                    source_answer = _quote("".join(map(coach_answer_span.without_answer_margins, originals)))
                 if (not shares_text or not has_number
                         or (quote not in source_answer and not visual)):
                     raise ValueError("答案无法核对原件。请提交原文答案或留空。")
@@ -1188,9 +1363,15 @@ class Task:
                         and coach_question_audit.normalize(heading[1]) != coach_question_audit.normalize(chapter_name)):
                     raise ValueError("原题位于其他章节，请以原件章节为准。")
                 question["coach_anchor"] = list(anchor)
+                if section:=workbook_appendix.printed_choice(question, self.printed_choices.get(key, {})):
+                    question["printed_section"] = section
         if self.integrated:
             question["coach_figures"] = figures + question_evidence
             question["coach_answer_figures"] = answer_crops
+            if answer_crops and answer_check and kind in ("short", "written") and self.sources[key]["kind"] == "pdf":
+                from . import answer_regions
+                question["coach_answer_figures"] = answer_regions.refine_answer_crops(
+                    self.sources[key].get("path"), self.pages[key], question)
         if part:
             if question_evidence or answer_evidence:
                 part["visual_transcription"] = True
@@ -1303,6 +1484,13 @@ class Task:
                     raise ValueError("每节至少提供一条可复核的引用。")
                 clean = {"title": _bounded_text(item.get("title"), 190), "body": _bounded_text(item.get("body"), 16000),
                          "refs": [self._ref(r.get("source"), r.get("start"), r.get("end", r.get("start"))) for r in refs]}
+                if self.kind == "exam":
+                    for ref in clean["refs"]:
+                        for page in range(ref["start"],ref["end"]+1):
+                            location = (ref["source"],page)
+                            if getattr(self, "scan_origins", {}).get(location) == "需核原图" and location not in self.picture_checked:
+                                raise ValueError(f"扫描页 {location[0]} 第 {page} 页没有可读文字。请先用 coach_picture 核对该页再引用。")
+                    coach_exam_answers.verify_section(clean)
                 if self.kind == "lecture" and item.get("section_kind") == "memory":
                     scope = item.get("scope")
                     source = self.sources.get(scope) if isinstance(scope, str) else None
@@ -1311,6 +1499,8 @@ class Task:
                         raise ValueError("记忆清单需指定课件 scope 并引用该课件已读的页面。")
                     clean.update(section_kind="memory", scope=source["file"],
                                  title=f"{Path(source['name']).stem} · 记忆清单")
+                    if links := lecture_map.approved_links(self,scope,item.get("links")):
+                        clean["_approved_links"] = links
                 elif self.integrated and self.kind == "lecture":
                     slide, outline = item.get("slide"), item.get("outline")
                     if not isinstance(slide, dict) or not isinstance(outline, list) or not outline:
@@ -1325,6 +1515,13 @@ class Task:
                             (page["source"], page["start"]) not in self.picture_checked):
                         raise ValueError("尚未取得这一页的原图，请先用 coach_read 重新读取该课件页。")
                     clean.update(slide=page, outline=rank)
+                    if getattr(self,"deck_maps",None):
+                        for ref in clean["refs"]:
+                            if ref["source"]==page["source"] and self.visual_deck(ref["source"]):
+                                if any((ref["source"],p) not in self.picture_checked
+                                       for p in range(ref["start"],ref["end"]+1)):
+                                    raise ValueError("同课件跨页引用需先核对目标页原图。")
+                        clean["checked_slide_refs"] = True
                 if self.kind == "selftest":
                     clean["answer"] = _bounded_text(item.get("answer"), 5000)
                 if self.kind=="lecture":
@@ -1345,6 +1542,21 @@ class Task:
         else:
             self.staged.extend(accepted)
         return {"accepted": len(accepted), "total_staged": len(self.staged), "rejected": rejected}
+
+    def _bind_appendix(self, key, item):
+        if item.get("coach_answer_figures"):
+            return False
+        hit = workbook_appendix.evidence(item,self.appendix_pairs[key])
+        if not hit:
+            return False
+        current = item.get("answer") or ""
+        if current and _quote(current) != _quote(hit["answer"]):
+            raise ValueError(f"第 {hit['start']} 页 {hit['section']} 第 {hit['number']} 题的原书答案与本次提交不同，请核对题型和题号。")
+        ref = self._ref(key,hit["start"],hit["end"])
+        item.update(answer=hit["answer"], coach_answer_refs=[ref], answer_status="found",
+                    coach_answer_check={"mode":"numbered_span","section":hit["section"],
+                                        "start":hit["start"],"end":hit["end"]})
+        return True
 
     def _verify_questions(self, coverage, conn):
         if not isinstance(coverage, list) or not all(isinstance(row, dict) for row in coverage):
@@ -1406,10 +1618,16 @@ class Task:
             if len(submitted[key]) != questions:
                 raise ValueError(f"{label} 按原文清点 {questions} 题，已通过核对 {len(submitted[key])} 题；请核对缺项或重计原文。")
             for item in submitted[key].values():
+                if self.appendix_pairs.get(key):
+                    self._bind_appendix(key,item)
                 for ref in (*item["coach_refs"], *item["coach_answer_refs"]):
                     if not all(page in covered for page in range(ref["start"], ref["end"] + 1)):
                         raise ValueError(f"{label} 的覆盖清单遗漏题目或答案引用页 {ref['start']}–{ref['end']}。")
             checked[key] = {"questions": questions, "units": len(covered), "already_in_bank": len(registered)}
+            if self.appendix_pairs.get(key):
+                paired = [item for item in submitted[key].values() if item.get("answer") or item.get("coach_answer_figures")]
+                checked[key]["with_answers"] = len(paired)
+                checked[key]["missing_answers"] = questions - len(paired)
         if missing := sources - checked.keys():
             raise ValueError("以下原件尚未核对：" + "、".join(self.sources[key]["name"] for key in sorted(missing)))
         self.question_coverage = checked
@@ -1426,6 +1644,8 @@ class Task:
             sources = {k: {f: v[f] for f in fields if f in v} for k, v in self.sources.items()
                        if k != "book" or not self.require_question_coverage}
             return {"chapter": self.title, "sources": sources, "book_units": len(self.book_rows), "book_index": self.book_guide,
+                    **({"classroom_candidates":self.classroom_candidates}
+                       if self.kind=="exam" and getattr(self,"classroom_candidates",None) else {}),
                     "previous_outputs": [r["kind"] for r in library(conn, self.chapter)["outputs"]]}
         if name == "coach_locate_questions":
             return self.locate_questions(args.get("source"), args.get("offset", 0))
@@ -1438,9 +1658,11 @@ class Task:
             return self.find(args.get("source"), args.get("query"))
         if name == "coach_picture":
             key, page = args.get("source"), args.get("page")
+            if key == "book":
+                raise ValueError("book 是教材切块。看图须定位 book_original 的 PDF 物理页，先 coach_read 该页，再以相同来源与页号调用 coach_picture。")
             ref = self._ref(key,page,page)
             if ref.get("kind") not in ("pdf","pptx"):
-                raise ValueError("请选择已读取的 PDF 或 PPTX 页。")
+                raise ValueError("当前原件没有 PDF 或 PPTX 页图。请核对 coach_sources 中的来源。")
             picture = source_pdf_page(ref["file"],page,ref["version"])
             self.picture_checked.add((key, page))
             return picture
@@ -1457,7 +1679,13 @@ class Task:
                 self.exam_answers.ready_items(conn)
                 if not self.questions_seen:
                     raise ValueError("请先读取本章题库；没有题目时先摘题。")
-            return self.stage(args.get("items"))
+            result = self.stage(args.get("items"))
+            if self.kind=="exam" and getattr(self,"classroom_candidates",None):
+                result["classroom_use"] = "结束时用候选 hint 与已接收的成稿 section 报告同级优先，未改变排序传 []。"
+                result["new_sections"] = [
+                    {"section":i+1,"title":self.staged[i]["title"]} for i in
+                    range(len(self.staged)-result["accepted"],len(self.staged))]
+            return result
         if name == "coach_finish":
             if not self.require_question_coverage and (not self.opened or (self.kind != "questions" and not self.staged)):
                 raise ValueError("请先读取来源并提交成果。")
@@ -1467,6 +1695,9 @@ class Task:
                 self.exam_answers.verify_tag_coverage(conn)
                 if not self.questions_seen:
                     raise ValueError("请先读取本章题库；没有题目时先摘题。")
+            if self.kind == "exam":
+                coach_exam_answers.verify_sections(self.staged)
+                self.classroom_receipt = lecture_map.exam_receipt(self, args.get("classroom_use"))
             if self.require_question_coverage:
                 self._verify_questions(args.get("coverage"), conn)
             if self.kind == "lecture":
@@ -1515,6 +1746,8 @@ class Task:
     def commit(self, conn):
         if getattr(self,"span",None):
             raise ValueError("分组草稿不得单独覆盖整份精讲。")
+        if self.kind == "exam" and not self.finished:
+            raise ValueError("考点研判未完成，请核对原题与正文，再调用 coach_finish。现有聚焦保留。")
         if self.integrated and self.kind == "lecture" and not self.finished:
             raise ValueError("逐页精讲和记忆清单尚未通过完整性核对，不覆盖现有讲义。")
         if not self.staged and not (self.kind == "questions" and self.finished):
@@ -1529,10 +1762,20 @@ class Task:
         for source in self.sources.values():
             if "path" in source and _version(source["path"]) != source["version"]:
                 raise ValueError("原件已更新，请重新启动任务。")
+        for key, digest in getattr(self, "deck_hashes", {}).items():
+            source = self.sources[key]
+            if source.get("path") and db.sha256_file(source["path"]) != digest:
+                raise ValueError("课件内容在撰写期间已变更，请重启精讲。")
+            conversion = source.get("conversion") or {}
+            if conversion.get("layout")=="multi_slide":
+                original = (self.raw_dir / conversion["original"]).resolve()
+                if (not original.is_relative_to(self.raw_dir) or
+                        not multippt.current(original,source["path"])):
+                    raise ValueError("拼版课件或页码映射已更新，请重启精讲。")
         if self.exam_answers is not None:
             self.exam_answers.verify_tag_coverage(conn)
         if self.kind == "questions":
-            if not self.staged:
+            if not self.staged and not any(self.appendix_pairs.values()):
                 saved = "本轮核对完成，无新增原题。"
             elif self._registered_workbook:
                 saved = coach_workbook.save(self, conn)
@@ -1547,7 +1790,11 @@ class Task:
                 coverage.append(f"{value['name']} {len(units)} 个位置（第 {units[0]} 至 {units[-1]} 处之间）")
         if self.question_coverage:
             coverage = [f"{self.sources[key]['name']} {row['units']} 个位置，本轮核对 {row['questions']} 道，已有 {row['already_in_bank']} 道"
+                        + (f"，含答案 {row['with_answers']} 道，未核准答案 {row['missing_answers']} 道"
+                           if "with_answers" in row and row["questions"] else "")
                         for key, row in self.question_coverage.items()]
+        if self.kind=="exam" and getattr(self,"classroom_receipt",""):
+            saved += "\n" + self.classroom_receipt
         return saved + "\n\n实际读取：" + "；".join(coverage) + "。"
 
     def _save_questions(self, conn):
@@ -1556,6 +1803,9 @@ class Task:
                    for row in conn.execute("SELECT id,abs_path,content_hash FROM documents")}
         existing, anchored, printed_anchors, legacy = {}, {}, {}, {}
         keys_by_file = {self.sources[key]["file"]: key for key in self.question_indexes}
+        sheets = {(str(self.sources[key]["path"]), index.digest): key
+                  for key, index in self.question_indexes.items() if getattr(index, "numbered_pages", None)}
+        legacy_printed = {}
         for row in question_bank.exam_items(conn, self.chapter):
             source = sources[row["doc_id"]]
             if row.get("coach_refs"):
@@ -1567,11 +1817,38 @@ class Task:
                         if anchor in self.question_printed[key]:
                             printed_anchors[row["id"]] = anchor
             else:
-                legacy[(*source, *_question_text_key(row))] = row
+                key = sheets.get(source)
+                if key and (pos := coach_question_audit.legacy_numbered_anchor(
+                        self.question_indexes[key], self.question_printed[key], row)):
+                    legacy_printed[(*source, *pos)] = row
+                    printed_anchors[row["id"]] = pos
+                else:
+                    legacy[(*source, *_question_text_key(row))] = row
         added = completed = duplicate = 0
         changed = False
         documents, hashes = {}, {}
         with conn:
+            # Recovery also works when all original questions were already in
+            # the bank and a subsequent audit only consulted the answer pages.
+            for key, matches in self.appendix_pairs.items():
+                source = self.sources[key]
+                for (file, digest, *position), previous in anchored.items():
+                    if file != str(source["path"]) or digest != self.question_indexes[key].digest:
+                        continue
+                    anchor = tuple(position)
+                    hit = matches.get(anchor)
+                    if not hit or previous.get("answer") or previous.get("coach_answer_figures"):
+                        continue
+                    if any((key,p) not in self.opened for p in range(hit["start"],hit["end"]+1)):
+                        continue
+                    incoming = {**previous,"coach_anchor":list(anchor)}
+                    if self._bind_appendix(key,incoming):
+                        changes = {field:incoming[field] for field in coach_answer_span.ANSWER_FIELDS if field in incoming}
+                        conn.execute("UPDATE question_bank_items SET payload=json_patch(payload,?) WHERE id=?",
+                                     (_json(changes),previous["id"]))
+                        previous.update(changes)
+                        changed = True
+                        completed += 1
             for item in self.staged:
                 ref = item["coach_refs"][0]
                 source_key = ref["source"]
@@ -1588,7 +1865,8 @@ class Task:
                 exact = existing.get(identity)
                 if exact and current_printed and printed_anchors.get(exact["id"]) not in (None, current_printed):
                     exact = None
-                prior = anchored.get(anchor) or exact or legacy.pop((*context, *_question_text_key(item)), None)
+                prior = (anchored.get(anchor) or exact or legacy_printed.get(anchor)
+                         or legacy.pop((*context, *_question_text_key(item)), None))
                 if prior:
                     existing[identity] = prior
                 if prior:
@@ -1653,6 +1931,8 @@ class Task:
         return ident, chunk_id
 
     def _save_document(self, conn):
+        if self.kind == "exam":
+            coach_exam_answers.verify_sections(self.staged)
         combined = self.integrated and self.kind in ("lecture", "terms", "exam")
         kind = "lecture" if combined else self.kind
         heading = self.title + " · " + KINDS[kind]
@@ -1661,8 +1941,10 @@ class Task:
             scopes = [src["file"] for src in self.sources.values() if src["category"] == "课件"]
             previous = next((item["sections"] for item in library(conn,self.chapter)["outputs"] if item["kind"] == kind), [])
             if self.kind == "lecture":
-                pages = {(row["slide"]["file"], row["slide"]["start"]): row for row in self.staged if row.get("slide")}
-                memories = {row["scope"]: row for row in self.staged if row.get("section_kind") == "memory"}
+                pages = {(row["slide"]["file"], row["slide"]["start"]): dict(row)
+                         for row in self.staged if row.get("slide")}
+                memories = {row["scope"]: dict(row) for row in self.staged if row.get("section_kind") == "memory"}
+                lecture_map.link_rows(pages, memories)
                 old = [row for row in previous if (row.get("slide") or row.get("section_kind"))
                        and row.get("slide", {}).get("file") not in scopes
                        and not (row.get("section_kind") == "memory" and row.get("scope") in scopes)]
@@ -1799,7 +2081,7 @@ def _save_preview(path, image):
         temporary.unlink(missing_ok=True)
 
 
-def source_pdf_page(file, page, version, crop=None, *, preview=False, raw_dir=None, log_dir=None):
+def source_pdf_page(file, page, version, crop=None, *, preview=False, reader=False, raw_dir=None, log_dir=None):
     path = raw_path(file, raw_dir)
     suffix = path.suffix.casefold()
     if suffix not in (".pdf",".pptx") or version != ":".join(str(v) for v in _version(path)):
@@ -1809,7 +2091,9 @@ def source_pdf_page(file, page, version, crop=None, *, preview=False, raw_dir=No
     if preview and crop is not None:
         raise ValueError("课件预览不支持裁片。")
     cache = Path(log_dir or config.LOG_DIR) / "coach-pages" / db.sha256_text(str(path) + version)[:24]
-    preview_path = cache / f"preview_{page:02d}.webp"
+    # Small PDFs made by splitting multi-slide handouts need a new preview cache.
+    prefix = "reader_v2" if suffix == ".pdf" and reader else "preview"
+    preview_path = cache / f"{prefix}_{page:02d}.webp"
     if preview and preview_path.is_file():
         return preview_path.read_bytes()
     if suffix == ".pptx":
@@ -1836,7 +2120,9 @@ def source_pdf_page(file, page, version, crop=None, *, preview=False, raw_dir=No
             clip = pymupdf.Rect(clip.width*x0,clip.height*y0,clip.width*x1,clip.height*y1)
             # 目测框常把结构切掉一角，按墨迹连通域扩到完整图形再加白边
             clip = crop_guard.refine(original, clip)
-        scale = min((190 if crop else 105)/72, (1280 if preview else 1800)/max(clip.width,clip.height,1))
+        # Fit the viewport. Keep evidence crops and model input byte-for-byte compatible.
+        fit = (1280 if preview else 1800) / max(clip.width, clip.height, 1)
+        scale = fit if reader and crop is None else min((190 if crop else 105)/72, fit)
         pixmap = original.get_pixmap(matrix=pymupdf.Matrix(scale, scale),clip=clip)
         if preview:
             from PIL import Image

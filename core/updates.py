@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 # git archive substitutes this for source ZIPs and the Windows bundle.
 ARCHIVE_SHA = "$Format:%H$"
 REPO = "silentdolphin73859/study_agent"

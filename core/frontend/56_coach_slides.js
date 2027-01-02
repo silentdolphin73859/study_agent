@@ -11,23 +11,32 @@ function coachSlideIndex(sections){
   return byFile;
 }
 
-function coachSlideMatches(text, before, from, pages){
+function coachSlideMatches(text, before, from, pages, verified, checked=false){
   const found = [];
   const pattern = /(?:第\s*)?\d{1,5}(?:(?:\s*页)?\s*[、,，和及至到–—~～-]\s*(?:第\s*)?\d{1,5})*\s*页|(?:上|下|前|后)一?页|(?:课件|幻灯片|PPTX?)\s*(?:P\.?|页码?|#)\s*\d{1,5}(?![\d.])/gi;
   for (const m of text.matchAll(pattern)){
-    const label=m[0], prefix=(before+text.slice(0,m.index)).split(/[。！？；;\n]/).at(-1);
+    const label=m[0], {text:prefix,detached}=coachCitationScope(before+text.slice(0,m.index));
     const named=[...prefix.matchAll(/教材|课本|原书|印刷|书页|纸质|PDF|试卷|习题集|考试资料|课件|幻灯片|PPTX?/gi)].at(-1)?.[0];
     if (/(?:共|总计|合计|连续|全书|全章)\s*$/.test(prefix)) continue;
     if (named && !/(?:后面|前面|前文|下文|上文)\s*$/.test(prefix) && !/^(课件|幻灯片|PPTX?)$/i.test(named) && !/^(课件|幻灯片|PPTX?)/i.test(label)) continue;
     if (/^\d/.test(label) && !/(?:第|课件|幻灯片|PPTX?|见|看|回到|参照|对照|原页)\s*$/i.test(prefix)) continue;
     if (/(?:另|其他|上|下)一?份课件\s*$/.test(prefix) || /第\s*\d+\s*章\s*$/.test(prefix)) continue;
     const nums=(label.match(/\d+/g)||[]).map(Number);
-    if (!nums.length && from) nums.push(from+(/^[上前]/.test(label)?-1:1));
+    if (!nums.length && from){
+      // Relative wording is prose, not a navigation command. Only new, checked
+      // lectures can establish whether the author actually cited the neighbour.
+      const neighbour=from+(/^[上前]/.test(label)?-1:1);
+      if (checked && !verified?.has(neighbour)) continue;
+      nums.push(neighbour);
+    }
     if (nums.length===2 && /[至到–—~～-]/.test(label)){
       const [a,b]=nums;
       if (a>b || b-a>pages.size) continue;
       nums.splice(0,2,...Array.from({length:b-a+1},(_,i)=>a+i));
     }
+    // Without an explicit slide marker, require a same-deck citation where
+    // a recently closed textbook reference could make the target ambiguous.
+    if (detached && !named && /^第/.test(label) && !nums.every(page=>verified?.has(page))) continue;
     const targets=[...new Set(nums)].filter(page=>page!==from && pages.has(page));
     if (targets.length && nums.every(page=>pages.has(page))) found.push({at:m.index,label,targets});
   }
@@ -37,6 +46,15 @@ function coachSlideMatches(text, before, from, pages){
 function coachLinkSlides(content,section,sections,pages,jump){
   if (!pages?.size || !content) return;
   const from=Number(section.slide?.start || 0);
+  const verified=new Set();
+  if (section.slide?.file && section.slide.version && Array.isArray(section.refs)){
+    for (const ref of section.refs){
+      if (ref?.file!==section.slide?.file || ref.version!==section.slide?.version ||
+          !Number.isSafeInteger(ref.start) || !Number.isSafeInteger(ref.end) ||
+          ref.start<1 || ref.end<ref.start || ref.end-ref.start>15) continue;
+      for(let n=ref.start;n<=ref.end;n++) verified.add(n);
+    }
+  }
   function link(page,label,related=false){
     const button=document.createElement('button');
     button.type='button';
@@ -60,7 +78,13 @@ function coachLinkSlides(content,section,sections,pages,jump){
     const range=document.createRange();
     range.setStart(block,0);
     range.setEnd(node,0);
-    const matches=coachSlideMatches(node.data,range.toString(),from,pages);
+    const matches=coachSlideMatches(node.data,range.toString(),from,pages,verified,section.checked_slide_refs)
+      .filter(({targets})=>targets.every(n=>{
+        const slide=sections[pages.get(n)]?.slide;
+        return !section.checked_slide_refs || (slide?.file===section.slide?.file &&
+          slide?.version && slide.version===section.slide?.version &&
+          (Math.abs(n-from)<8 || verified.has(n)));
+      }));
     if (!matches.length) continue;
     let offset=0;
     const out=[];
@@ -90,6 +114,26 @@ function coachLinkSlides(content,section,sections,pages,jump){
     node.replaceWith(...out,node.data.slice(offset));
   }
   if (section.section_kind==='memory') coachRelatedSlides(content,sections,pages,link);
+  // Approved with the full deck in view. A partial share must not link to a
+  // similarly numbered slide from another deck or version.
+  if (from && section.slide?.version && Array.isArray(section.related_pages)){
+    const seen = new Set([...content.querySelectorAll('[data-slide-page]')].map(el=>Number(el.dataset.slidePage)));
+    const row=document.createElement('p');
+    row.className='coach-cross-links';
+    for (const edge of section.related_pages.slice(0,2)){
+      const page=edge?.page;
+      const target=sections[pages.get(page)];
+      if (!Number.isInteger(page) || page<=0 || page===from || seen.has(page) ||
+          target?.slide?.file!==section.slide.file || target.slide.version!==section.slide.version ||
+          !['因果','对比','条件','机制','应用','例外','推导'].includes(edge.kind)) continue;
+      seen.add(page);
+      row.append(link(page,edge.kind+' · 第 '+page+' 页',true));
+    }
+    if (row.childElementCount){
+      row.prepend('关联精讲 ');
+      content.append(row);
+    }
+  }
 }
 
 // 旧清单没有逐条来源。用本课件标题、公式和连续原文定位，明显不唯一时留空。

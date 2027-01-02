@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from . import question_bank, question_exam_tags, share_content, study, study_coach
+from . import question_bank, question_exam_tags, review_scope, share_content, study, study_coach
 
 
 def encode(value):
@@ -134,10 +134,10 @@ def _private(conn, target, points):
             marks = {v["question_id"]:v for v in json.loads(row["marks"])}
             for q in json.loads(row["questions"]):
                 m = marks.get(q["id"], {})
-                if not m.get("answer") and not q.get("answer"):
+                if m.get("excluded") or (not m.get("answer") and not q.get("answer")):
                     continue
                 src = points.get(q.get("point_id"), {})
-                yield _row("selftest", (row["id"],q["id"]), q["prompt"], m.get("answer") or q["answer"], src.get("chapter"),
+                yield _row("selftest", (row["id"],q["id"]), review_scope.display_prompt(q), m.get("answer") or q["answer"], src.get("chapter"),
                            "课件自测", link=src.get("id"), wrong=m.get("correct") is False,
                            deck=src.get("deck",""), chapter_key=src.get("chapter_key"))
     root = Path(target["notes_dir"]).resolve()

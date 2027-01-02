@@ -9,6 +9,7 @@ from threading import Lock
 
 from core import config, db, extract, pdf_fidelity, pdf_questions, question_bank_layout as layout, share_content, textbook
 from core.coach_question_audit import normalize
+from core import workbook_appendix
 from core.pdf_fidelity_format import DISPLAYS, IMAGES, PAGE_METADATA
 
 _PDF_LOCKS = tuple(Lock() for _ in range(16))
@@ -20,12 +21,42 @@ _PROMPT = re.compile(r"^(?:\d+\s*[-.、.)]\s*)?(?:(?:请|试)(?:判断|计算|�
                      r"^例如[，,:：].{0,250}[，,。](?:试用|请)(?=.*(?:比较|计算|求|判断|分析))|\?$", re.I)
 _EN_ANSWER = re.compile(r"^(?:(?:model|reference)\s+)?(?:answers?|answer key|solutions?)\s*:?$", re.I)
 _SCOPE = re.compile(r"(?:^|:)chapter-(\d+)(?:$|:)")
+_GROUP = re.compile(
+    r"^(分组练习|配套练习|课后习题|课后练习|练习题?|习题|题目|参考答案(?:与解析)?|习题答案|答案(?:解析)?)"
+    r"\s*[:：]?\s*第?\s*(\d{1,3})\s*[-–—－~～至]\s*(\d{1,3})\s*题?$")
+_SHEET_TITLE = re.compile(r"^[^/／|｜]{1,40}[/／|｜]\s*(第.+)$")
 
 
 def _heading(line):
     line = line.strip()
     match = textbook._CHAPTER_LINE.fullmatch(line) if len(line) <= 80 else None
     return (textbook._cn_to_int(match[1]), match[2].strip()) if match else None
+
+
+@dataclass(frozen=True)
+class NumberedPage:
+    role: str
+    section: str
+    first: int
+    last: int
+    line: int
+
+
+def _numbered_page(body):
+    """A range is evidence of a page role, never of an unprinted chapter or item."""
+    header = 0
+    for i, line in enumerate(body.splitlines()):
+        if not (s := line.strip()):
+            continue
+        header += 1
+        if header > 3:
+            break
+        if len(s) <= 40 and (match := _GROUP.fullmatch(s)):
+            first, last = int(match[2]), int(match[3])
+            if 1 <= first <= last:
+                role = "answers" if "答案" in match[1] else "questions"
+                return NumberedPage(role, match[1], first, last, i)
+    return None
 
 
 @dataclass
@@ -38,6 +69,8 @@ class PageIndex:
     blocks: dict | None = None
     block_offsets: dict | None = None
     digest: str = ""
+    answer_chapters: dict | None = None
+    numbered_pages: dict[int, NumberedPage] | None = None
 
     def candidates(self, chapter, title, bounds=()):
         candidates = defaultdict(set)
@@ -54,6 +87,11 @@ class PageIndex:
 
         for region in self.regions:
             page, kind = region["id"], region["mode"]
+            numbered = (self.numbered_pages or {}).get(page)
+            # A question mark in an explanation is a weak cue. Keep explicit
+            # question sections on mixed pages, but not inferred prose items.
+            if numbered and numbered.role == "answers" and kind == "questions" and not region.get("type"):
+                continue
             scope = _SCOPE.search(region["scope"])
             if scope and int(scope[1]) != chapter and not belongs(page, kind):
                 continue
@@ -61,14 +99,29 @@ class PageIndex:
                 candidates[page].add(kind)
 
         for page, body in self.text.items():
+            numbered = (self.numbered_pages or {}).get(page)
+            if numbered and belongs(page, numbered.role):
+                candidates[page].add(numbered.role)
             for line in body.splitlines():
                 line = layout._plain(line)
-                if belongs(page, "questions") and (_EXAMPLE.match(line) or _PROMPT.search(line)):
+                if (not (numbered and numbered.role == "answers") and belongs(page, "questions")
+                        and (_EXAMPLE.match(line) or _PROMPT.search(line))):
                     candidates[page].add("questions")
                 if belongs(page, "answers") and (_ANSWER_INLINE.match(line) or _EN_ANSWER.fullmatch(line)):
                     candidates[page].add("answers")
             if page in self.unreadable and belongs(page, "questions"):
                 candidates[page].add("unreadable")
+
+        # A chapter number can start halfway through the answer appendix.
+        # A physical page can finish one chapter and start a different one.
+        # Never inherit a preceding question chapter over this stronger signal.
+        for p, numbers in (self.answer_chapters or {}).items():
+            if chapter in numbers:
+                candidates[p] = {"answers"}
+                if p in self.unreadable:
+                    candidates[p].add("unreadable")
+            else:
+                candidates.pop(p,None)
 
         # The boundary pages allow the model to recover an exercise that starts
         # just before a heading or continues past its last numbered item.
@@ -81,22 +134,36 @@ class PageIndex:
 
 def build(text, anchors=None, unreadable=(), origin="原件文字", blocks=None, block_offsets=None, digest=""):
     anchors = dict(anchors or {})
-    headings, rows = {}, []
+    headings, rows, numbered_pages = {}, [], {}
     current = None
     for page, body in sorted(text.items()):
         first = next((line for line in body.splitlines() if line.strip()), "")
         # Ignore tables of contents; their printed page numbers are not physical anchors.
         direct = _heading(first) if not re.search(r"[.·…]{2,}|\s\d{1,4}\s*$", first) else None
         current = anchors.get(page) or direct or current
-        if current:
-            headings[page] = current
-        heading = f"原件 > 第{current[0]}章 {current[1]}" if current else ""
+        local = current
+        if group := _numbered_page(body):
+            numbered_pages[page] = group
+            # A running title such as "习题 / 第1章 等差数列" scopes only this
+            # sheet. A separate compilation may start on any following page.
+            label = _SHEET_TITLE.fullmatch(first.strip())
+            if (page not in anchors and label and not re.search(r"[.·…]{2,}|\s\d{1,4}\s*$", label[1])
+                    and (wrapped := _heading(label[1])) and wrapped[0] and wrapped[1]):
+                local = wrapped
+                current = None
+        if local:
+            headings[page] = local
+        heading = f"原件 > 第{local[0]}章 {local[1]}" if local else ""
         signals = "\n".join("参考答案" if _EN_ANSWER.fullmatch(line.strip()) else line for line in body.splitlines())
         rows.append({"id": page, "ref": f"p.{page}", "heading": heading, "text": signals})
     # The legacy exam fallback marks every page as a question if no heading
     # matches. Use the strict classifier here and add specific signals above.
+    answer_chapters = defaultdict(set)
+    for number, fragments in workbook_appendix.chapter_parts(text).items():
+        for page in fragments:
+            answer_chapters[page].add(number)
     return PageIndex(text, headings, tuple(layout.regions(rows, "textbook")), frozenset(unreadable), origin,
-                     blocks, block_offsets, digest)
+                     blocks, block_offsets, digest, dict(answer_chapters), numbered_pages)
 
 
 def spans(candidates):
@@ -120,17 +187,30 @@ def pdf_index(path, version, *, db_path=None):
     # construction for each source without blocking lookups on all other PDFs.
     with _PDF_LOCKS[hash(path) % len(_PDF_LOCKS)]:
         digest = _pdf_digest(path, version)
-        payload = None
-        if db_path is not None:
-            with closing(db.connect(db_path)) as conn:
-                if share_content.has_table(conn, "pdf_question_material"):
-                    row = conn.execute("""SELECT m.payload FROM pdf_question_material m
-                        JOIN documents d ON d.id=m.doc_id AND d.content_hash=m.source_hash
-                        WHERE d.abs_path=? AND m.source_hash=? AND d.status IN ('ok','partial')
-                        ORDER BY d.id LIMIT 1""", (str(path), digest)).fetchone()
-                    if row:
-                        payload = row[0]
+        payload = _prepared_payload(path, digest, db_path)
         return _pdf_index(path, version, config.OCR_DPI, digest, payload)
+
+
+def _prepared_payload(path, digest, db_path):
+    payload = None
+    if db_path is not None:
+        with closing(db.connect(db_path)) as conn:
+            if share_content.has_table(conn, "pdf_question_material"):
+                row = conn.execute("""SELECT m.payload FROM pdf_question_material m
+                    JOIN documents d ON d.id=m.doc_id AND d.content_hash=m.source_hash
+                    WHERE d.abs_path=? AND m.source_hash=? AND d.status IN ('ok','partial')
+                    ORDER BY d.id LIMIT 1""", (str(path), digest)).fetchone()
+                if row:
+                    payload = row[0]
+    return payload
+
+
+def _read_page_cache(cache):
+    try:
+        return {int(page): value for page, value in json.loads(cache.read_bytes()).items()
+                if isinstance(value, str) and value.strip() and str(page).isdigit() and int(page) > 0}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 def _prepared_structure(payload, digest):
@@ -159,6 +239,84 @@ def _prepared_structure(payload, digest):
     if not any(row["raw"].strip() and row["type"] not in PAGE_METADATA for row in rows.values()):
         return None, {}
     return {"rows": sorted(rows.values(), key=lambda row: (row["page"], row["order"], row["id"]))}, chapter_pages
+
+
+def _block_text(row):
+    kind, raw = row["type"], row["raw"].strip()
+    if kind in IMAGES:
+        captions = "\n".join(str(item.get("content") or "") for item in row.get("captions", []))
+        content = captions or "[原图]"
+    elif raw and (kind not in PAGE_METADATA | {"index", "ref_text"}
+                  or kind == "header" and layout.section(raw)[0] in ("answers", "questions", "section")):
+        content = f"$${raw}$$" if kind in DISPLAYS else raw
+    else:
+        return ""
+    return content
+
+
+@lru_cache(maxsize=1)
+def _review_engine():
+    # Used only under _OCR, with the same recognition settings as extract.
+    from core.pdf_rapid import rapid_reader
+    try:
+        return rapid_reader()
+    except ImportError:
+        return None
+
+
+@lru_cache(maxsize=96)
+def _review_scan(path, version, digest, db_path, page, dpi):
+    # No new persistent OCR records. Scope by file, subject DB and fingerprint.
+    engine = _review_engine()
+    if engine is None:
+        return ""
+    result = extract.ocr_pdf_pages(path, [page], dpi, engine=engine)
+    return "\n".join(b.text for b in result.blocks if b.page == page)
+
+
+def exam_scan_text(path, version, pages, *, db_path):
+    """Resolve requested physical pages only. Never launch full-book OCR."""
+    wanted = set(pages)
+    if not wanted:
+        return {}
+    with _PDF_LOCKS[hash(path) % len(_PDF_LOCKS)]:
+        digest = _pdf_digest(path, version)
+        parsed = pdf_fidelity.cached_structure(digest)
+        origin = "已有 PDF 保真识别"
+        if not parsed:
+            parsed, _ = _prepared_structure(_prepared_payload(path, digest, db_path), digest)
+            origin = "数据库保真资料"
+        found = {}
+        if parsed:
+            missing = set(parsed.get("missing_pages", ()))
+            parts = defaultdict(list)
+            for row in parsed["rows"]:
+                if not isinstance(row,dict) or type(row.get("page")) is not int or row["page"] not in wanted:
+                    continue
+                page = row["page"]
+                if (row.get("type") == "unread_page" or row.get("source_sha256",digest) != digest
+                        or not isinstance(row.get("raw"), str) or not isinstance(row.get("type"),str)):
+                    missing.add(page)
+                    continue
+                if content := _block_text(row):
+                    parts[page].append(content)
+            for page, texts in parts.items():
+                if page not in missing and any(t != "[原图]" for t in texts):
+                    found[page] = ("\n".join(texts), origin)
+        dpi = config.OCR_DPI
+        cache = pdf_fidelity._cache() / "coach-page-text-v1" / f"{digest}-{dpi}.json"
+        if wanted.difference(found) and cache.is_file():
+            for page, text in _read_page_cache(cache).items():
+                if page in wanted:
+                    found.setdefault(page, (text, "已有摘题页索引"))
+        for page in sorted(wanted.difference(found)):
+            with _OCR:
+                text = _review_scan(path, version, digest, db_path, page, dpi)
+            if text:
+                found[page] = (text, "本机按页识别")
+            else:
+                found[page] = ("[扫描页文字不可用，请用 coach_picture 核对原图]", "需核原图")
+        return found
 
 
 @lru_cache(maxsize=16)
@@ -204,13 +362,8 @@ def _pdf_index(path, version, dpi, digest, payload):
                 anchors.setdefault(page, heading)
             if kind in {"paragraph_title", "doc_title"} and (heading := _heading(raw)):
                 anchors[page] = heading
-            if kind in IMAGES:
-                captions = "\n".join(str(item.get("content") or "") for item in row["captions"])
-                content = captions or "[原图]"
-            elif raw and (kind not in PAGE_METADATA | {"index", "ref_text"}
-                          or kind == "header" and layout.section(raw)[0] in ("answers", "questions", "section")):
-                content = f"$${raw}$$" if kind in DISPLAYS else raw
-            else:
+            content = _block_text(row)
+            if not content:
                 continue
             offsets[row["id"]] = lengths[page]
             lengths[page] += len(normalize(content))
@@ -224,13 +377,7 @@ def _pdf_index(path, version, dpi, digest, payload):
         return build(text, anchors, unreadable, origin, blocks, offsets, digest)
 
     cache = pdf_fidelity._cache() / "coach-page-text-v1" / f"{digest}-{dpi}.json"
-    if scan and cache.is_file():
-        try:
-            recognized = {int(page): value for page, value in json.loads(cache.read_bytes()).items()}
-        except (OSError, ValueError, TypeError, AttributeError):
-            recognized = {}
-    else:
-        recognized = {}
+    recognized = _read_page_cache(cache) if scan and cache.is_file() else {}
     missing = [page for page in scan if page not in recognized]
     if missing:
         with _OCR:

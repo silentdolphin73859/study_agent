@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import agent_bridge, chat, config, kp_build, prompt_settings
+from . import agent_bridge, chat, config, kp_build, prompt_settings, textbook
 from .pipeline_runtime import cache as stage_cache
 from .pipeline_runtime import context as runtime_context
 from .pipeline_runtime import state as runtime_state
@@ -456,9 +456,10 @@ def _plan(doc_id: int, chapter: int, *, db_path=None) -> dict:
         fast_plan = (os.environ.get("TEXTBOOK_KP_FAST_PLAN") or "1").strip() != "0"
         rows = []
         if fast_plan:
-            meta_rows = conn.execute(
+            cursor = conn.execute(
                 "SELECT id, heading_path FROM chunks WHERE doc_id=? ORDER BY ord, id",
-                (doc_id,)).fetchall()
+                (doc_id,))
+            meta_rows = list(textbook.indexed_rows(conn, doc_id, cursor))
             match_ids = []
             for mr in meta_rows:
                 m = _CHAPTER_RE.search(str(mr["heading_path"] or ""))
@@ -475,9 +476,13 @@ def _plan(doc_id: int, chapter: int, *, db_path=None) -> dict:
                         (doc_id, *part)).fetchall())
                 rows.sort(key=lambda r: (int(r["ord"] or 0), int(r["id"])))
         if not fast_plan or not rows:
-            rows = conn.execute(
+            cursor = conn.execute(
                 "SELECT id, ord, source_ref, heading_path, text FROM chunks "
-                "WHERE doc_id=? ORDER BY ord, id", (doc_id,)).fetchall()
+                "WHERE doc_id=? ORDER BY ord, id", (doc_id,))
+            rows = list(textbook.indexed_rows(conn, doc_id, cursor))
+        elif rows and ">" not in (rows[0]["heading_path"] or ""):
+            by_id = {row["id"]: row["heading_path"] for row in meta_rows}
+            rows = [{**dict(row), "heading_path": by_id[row["id"]]} for row in rows]
     finally:
         conn.close()
     selected = []

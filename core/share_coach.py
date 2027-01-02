@@ -150,25 +150,59 @@ def _valid_record(record):
     )
 
 
+def _local_ref(conn, ref):
+    copy = {key: value for key, value in ref.items() if key != "chunk_ids"}
+    portable = copy.get("share_chunk_refs")
+    if isinstance(portable, list):
+        refs = [
+            item for item in portable
+            if isinstance(item, dict) and type(item.get("ord")) is int and 0 <= item["ord"] < 2**63
+            and isinstance(item.get("source"), str) and isinstance(item.get("text_hash"), str)
+            and "ref" in item and isinstance(item["ref"], (str, type(None)))
+        ]
+        copy["share_chunk_refs"] = refs
+        copy["chunk_ids"] = [
+            chunk for item in refs if (chunk := share_content.matching_chunk(conn, item)) is not None
+        ]
+    return copy
+
+
 def _local_section(conn, record):
     payload = {**record["payload"], _SOURCE_ORDER: record["position"], "share_point_id": record["point_id"]}
-    payload["refs"] = []
-    for ref in record["payload"]["refs"]:
-        copy = {key: value for key, value in ref.items() if key != "chunk_ids"}
-        portable = copy.get("share_chunk_refs")
-        if isinstance(portable, list):
-            refs = [
-                item for item in portable
-                if isinstance(item, dict) and type(item.get("ord")) is int and 0 <= item["ord"] < 2**63
-                and isinstance(item.get("source"), str) and isinstance(item.get("text_hash"), str)
-                and "ref" in item and isinstance(item["ref"], (str, type(None)))
-            ]
-            copy["share_chunk_refs"] = refs
-            copy["chunk_ids"] = [
-                chunk for item in refs if (chunk := share_content.matching_chunk(conn, item)) is not None
-            ]
-        payload["refs"].append(copy)
+    payload["refs"] = [_local_ref(conn, ref) for ref in record["payload"]["refs"]]
     return payload
+
+
+def relink_textbook(conn, book, key):
+    """Rebind deferred lectures, without replacing an existing local lecture."""
+    pending = conn.execute(
+        "SELECT c.chapter,c.kind,c.payload,c.document_id,d.extra FROM study_coach_outputs c "
+        "JOIN documents d ON d.id=c.document_id WHERE c.chapter LIKE 'shared-%' "
+        "AND instr(d.extra,?)>0 ORDER BY c.document_id", (key,)).fetchall()
+    for row in pending:
+        extra = share_content.document_extra(dict(row))
+        target = extra.get("share_coach_chapter")
+        if not _valid_chapter(target) or target["key"] != key:
+            continue
+        chapter = f"{book['id']}:{target['chapter']}"
+        if conn.execute("SELECT 1 FROM study_coach_outputs WHERE chapter=? AND kind=?",
+                        (chapter, row["kind"])).fetchone():
+            continue
+        # The first shared section may predate its textbook. Restore the
+        # cited text only at a matching page, ordinal and exact text digest.
+        sections = json.loads(row["payload"])
+        for section in sections:
+            for ref in section.get("refs") or []:
+                portable = ref.get("share_chunk_refs")
+                if not portable:
+                    continue
+                ref["chunk_ids"] = _local_ref(conn, ref).get("chunk_ids", [])
+        conn.execute("UPDATE study_coach_outputs SET chapter=?,payload=? WHERE document_id=? "
+                     "AND chapter=? AND kind=?", (chapter, share_content.canonical(sections),
+                                                 row["document_id"], row["chapter"], row["kind"]))
+        extra["chapter"] = chapter
+        conn.execute("UPDATE documents SET extra=? WHERE id=?",
+                     (share_content.canonical(extra), row["document_id"]))
 
 
 def import_sections(conn, doc, records, id_map, action):

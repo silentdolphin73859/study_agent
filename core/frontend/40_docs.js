@@ -3,7 +3,7 @@ const fmtSize = b => b < 1024 ? b + ' B'
   : (b < 1048576 ? (b/1024).toFixed(1) + ' KB' : (b/1048576).toFixed(1) + ' MB');
 
 let DOCS_TAB = 'main';
-const DOCS_TABS = { main:'资料', bank:'题库' };
+const DOCS_TABS = { main:'资料', bank:'题库', classroom:'课堂录音' };
 
 function docsTab(k){
   if (!DOCS_TABS[k] || k === DOCS_TAB) return;
@@ -21,15 +21,17 @@ const DOC_STATUS = {ok:'正常', partial:'部分完成', failed:'处理失败', 
 let DOCS_PAGE_SUBJECT = '';
 const DOCS_UPLOADS = new Map();
 async function viewDocs(){
+  const pageActive = activeView.bind(null,'docs',navigationEpoch);
   if (!SUBJ.loaded) await subjLoad();
   const pageSubject = SUBJ.loaded ? SUBJ.cur : '';
-  if (!pageSubject || CURRENT !== 'docs') return;
+  if (!pageSubject || !pageActive()) return;
   const tabBar = '<div class="card"><div class="row" id="docs-tabs">' +
     Object.entries(DOCS_TABS).map(([k,label]) => `<button class="ghost ${k === DOCS_TAB ? 'on' : ''}"
       onclick="docsTab('${k}')">${label}</button>`).join(' ') + '</div></div>';
   if (DOCS_TAB === 'bank') return viewQuestionBank(pageSubject, tabBar);
+  if (DOCS_TAB === 'classroom') return viewClassroom(pageSubject, tabBar);
   const [docsRes, rawRes] = await Promise.all([api('/api/docs'), api('/api/raw')]);
-  if (SUBJ.cur !== pageSubject || CURRENT !== 'docs' || DOCS_TAB !== 'main') return;
+  if (SUBJ.cur !== pageSubject || !pageActive() || DOCS_TAB !== 'main') return;
   DOCS_PAGE_SUBJECT = pageSubject;
   const raw = rawRes;
   const coachMode = raw.coach_mode === true;
@@ -43,6 +45,8 @@ async function viewDocs(){
   const pendingFiles = rawFiles.filter(f => f.state !== 'indexed' && f.supported && (!coachMode || canIngestBook(f)));
   const pending = pendingFiles.length;
 
+  // 参数既要按 JavaScript 字符串编码，又要按 HTML 属性转义。文件名可含单引号或实体文本。
+  const fileArg = value => esc(JSON.stringify(String(value ?? '')));
   const rows = documents.map(d => {
     return `
     <tr>
@@ -58,14 +62,14 @@ async function viewDocs(){
         ${coachMode ? '' : `<button class="ghost" onclick="reindexOne(${d.id})"
           title="按文件内容重新整理">重新入库</button>`}
         <button class="ghost" onclick="renameDocTitle(${d.id},
-          ${JSON.stringify(d.title||'').replace(/"/g,'&quot;')})"
+          ${fileArg(d.title||'')})"
           title="更改看板上显示的标题">修改标题</button>
         <button class="ghost" onclick="renameRawFile(${d.id},
-          ${JSON.stringify(d.rel||'').replace(/"/g,'&quot;')},
-          ${JSON.stringify((d.rel||'').split('/').pop()||'').replace(/"/g,'&quot;')})"
+          ${fileArg(d.rel||'')},
+          ${fileArg((d.rel||'').split('/').pop()||'')})"
           title="更改原文件名称">重命名文件</button>
-        <button class="ghost" onclick="deleteDoc(${d.id}, ${JSON.stringify(d.path).replace(/"/g,'&quot;')},
-          ${JSON.stringify(d.title||d.path).replace(/"/g,'&quot;')})"
+        <button class="ghost" onclick="deleteDoc(${d.id}, ${fileArg(d.path)},
+          ${fileArg(d.title||d.path)})"
           style="color:var(--bad)">移除资料</button>
       </div></details></td>
     </tr>`;
@@ -80,15 +84,15 @@ async function viewDocs(){
       primary = `<button class="act" data-coach-book="${esc(f.rel)}"
         data-force="${f.state === 'indexed'}">${f.state === 'indexed'?'重新按章入库':'按章入库'}</button>`;
     } else if (!coachMode && f.state === 'indexed') {
-      acts.push(`<button class="ghost" onclick="reindex('${esc(f.rel)}', true)">重新入库</button>`);
-      acts.push(`<button class="ghost" onclick="deleteDoc(${f.doc_id}, '${esc(f.rel)}', '${esc(f.name)}')"
+      acts.push(`<button class="ghost" onclick="reindex(${fileArg(f.rel)}, true)">重新入库</button>`);
+      acts.push(`<button class="ghost" onclick="deleteDoc(${f.doc_id}, ${fileArg(f.rel)}, ${fileArg(f.name)})"
         style="color:var(--bad)">移除资料</button>`);
     } else if (!coachMode && f.supported) {
-      primary = `<button class="act" onclick="reindex('${esc(f.rel)}')">入库</button>`;
+      primary = `<button class="act" onclick="reindex(${fileArg(f.rel)})">入库</button>`;
     }
-    acts.push(`<button class="ghost" onclick="renameRawFile(${f.doc_id || 'null'}, ${JSON.stringify(f.rel).replace(/"/g,'&quot;')}, ${JSON.stringify(f.name).replace(/"/g,'&quot;')})"
+    acts.push(`<button class="ghost" onclick="renameRawFile(${f.doc_id || 'null'}, ${fileArg(f.rel)}, ${fileArg(f.name)})"
       title="更改原文件名称">重命名文件</button>`);
-    acts.push(`<button class="ghost" onclick="deleteRaw('${esc(f.rel)}', ${f.doc_id || 'null'})"
+    acts.push(`<button class="ghost" onclick="deleteRaw(${fileArg(f.rel)}, ${f.doc_id || 'null'})"
       style="color:var(--bad)">删除文件</button>`);
     return `<tr>
       <td><input type="checkbox" class="raw-delete-cb" data-rel="${esc(f.rel)}" aria-label="选择文件 ${esc(f.name)}"></td>
@@ -109,7 +113,7 @@ async function viewDocs(){
       <div class="sub" style="margin-bottom:10px">原文件可能已被移动或改名，可从列表移除这些记录。</div>
       <table><tbody>${orphans.map(o => `<tr>
         <td>${esc(o.path)}</td>
-        <td><button class="ghost" onclick="deleteDoc(${o.id}, '${esc(o.path)}', '${esc(o.path)}')"
+        <td><button class="ghost" onclick="deleteDoc(${o.id}, ${fileArg(o.path)}, ${fileArg(o.path)})"
           style="color:var(--bad)">移除记录</button></td>
       </tr>`).join('')}</tbody></table>
     </details>` : '';

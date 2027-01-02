@@ -18,6 +18,7 @@ class Capability:
 ID = {"type": "integer", "minimum": 1, "maximum": 2**53-1}
 NUMBER = {"type": "integer", "minimum": 0, "maximum": 100_000}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 400}
+QUESTION_ID = {**TEXT, "description": "从 read_questions 返回的题目 id 原样复制字符串，不能使用题号、序号或资料编号"}
 BODY = {**TEXT, "maxLength": 12_000}
 FLAG = {"type": "boolean"}
 WORKERS = {**ID, "maximum": 4}
@@ -102,7 +103,7 @@ READ = {
     "preview": read("教材预习结果", "/api/preview/doc", **CH),
     "chapter_summary": read("教材知识点总结", "/api/textbook-kp/doc", **CH),
     "chapter_binding": read("课件与教材的章节绑定", "/api/deck-chapter", doc_id=ID),
-    "questions": read("题库章节、题目与考点", "/api/question-bank", chapter=TEXT, offset=NUMBER,
+    "questions": read("题库按章计数与精讲目录（不传参数，含零题章），传 chapter 才读取题目与考点", "/api/question-bank", chapter=TEXT, offset=NUMBER,
                       source_id=ID, question_type=choices("choice", "blank", "definition", "short", "written", "calculation", "other")),
     "review_queue": read("待复习清单", "/api/queue", limit={**ID, "maximum": 50}),
     "review_items": read("知识点复习条目", "/api/kps"),
@@ -124,7 +125,7 @@ WRITE = {
     "add_lesson": action("添加每周课程", "/api/timetable/save", LESSON_FIELDS, "写入总览的每周课程表。"),
     "edit_lesson": action("修改每周课程，只填需要修改的字段；请先取得课程编号和版本",
                           "/api/timetable/save", {**LESSON_TARGET, **LESSON_FIELDS}, "更新总览的每周课程表。"),
-    "delete_lesson": action("从课程表删除一节课；请先取得课程编号和版本",
+    "delete_lesson": action("仅当用户明确要求删除课表中的指定课程时使用。先读取课程编号和版本，同名课程需用户写明编号",
                              "/api/timetable/delete", LESSON_TARGET, "从总览的每周课程表删除指定课程。"),
     "import_timetable": action("导入用户已准备的教务课表；先查询 read_timetable_imports",
                                "/api/timetable/import", {"import_id": TEXT}, "把教务课程加入总览课程表。"),
@@ -147,8 +148,8 @@ WRITE = {
                                          "会永久删除所选课件的知识点产物和备份，原资料留在库中。", "select_documents"),
     "start_preview": action("预习教材章节（可重新生成）", "/api/preview/start", {**CH, "force": FLAG}, MODEL, "preview"),
     "bind_chapter": action("绑定课件与教材章节", "/api/deck-chapter", {**CH, "book_id": ID}),
-    "assign_question": action("调整题目所属章节", "/api/question-bank/assign", {"id": ID, "chapter": TEXT}),
-    "edit_exam_tag": action("修改并锁定题目考点", "/api/question-bank/tags/edit", {"id": ID, "tag": {**TEXT, "maxLength": 10}}),
+    "assign_question": action("调整题目所属章节", "/api/question-bank/assign", {"id": QUESTION_ID, "chapter": TEXT}),
+    "edit_exam_tag": action("修改并锁定题目考点", "/api/question-bank/tags/edit", {"id": QUESTION_ID, "tag": {**TEXT, "maxLength": 10}}),
     "clear_bank": action("清除题库数据", "/api/question-bank/clear", {"scope": choices("questions", "exam_tags")},
                          "永久清除当前学科所选的数据。清除摘题会同时清除相应答案、考点及缓存。", "clear"),
     "enroll_review": action("加入课件复习计划", "/api/deck-enroll", DOC),
@@ -196,8 +197,8 @@ PAGES = {
     "overview": "打开总览", "materials": "打开资料中心", "upload": "打开资料上传或教材入库",
     "share": "打开分享包导入与导出", "data_delete": "打开资料删除与清理",
     "bank": "打开题库", "bank_clear": "打开题库数据清理", "kps": "打开知识点",
-    "term_edit": "打开名词解释编辑",
-    "knowledge_links": "打开知识点关联分析", "preview": "打开教材预习",
+    "term_edit": "打开名词解释（精讲名词只读，旧版可编辑）",
+    "knowledge_links": "选择知识点并查看知识联系", "preview": "打开教材预习",
     "review": "打开复习和自测", "assistant": "打开问答", "notes": "打开笔记",
     "mistakes": "打开错题", "settings": "打开设置", "guide": "打开使用指南",
 }

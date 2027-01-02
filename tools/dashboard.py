@@ -3786,15 +3786,13 @@ def _chapters_of_doc(conn, doc_id: int) -> list[dict]:
     章号解析复用 `core.textbook._cn_to_int`（与认章用的是同一个解析，
     中文数字与阿拉伯数字都能认）。
     """
-    from core.textbook import _cn_to_int
+    from core.textbook import _cn_to_int, indexed_rows
     agg: dict[str, dict] = {}
-    for r in conn.execute("SELECT heading_path, source_ref FROM chunks "
-                          "WHERE doc_id=?", (doc_id,)):
+    cursor = conn.execute("SELECT heading_path, source_ref FROM chunks "
+                          "WHERE doc_id=? ORDER BY ord,id", (doc_id,))
+    for r in indexed_rows(conn, doc_id, cursor):
         parts = [p.strip() for p in str(r["heading_path"] or "").split(">")]
         label = parts[1] if len(parts) > 1 else ""
-        if not label:
-            # 只有一级面包屑时，它自己可能就是章
-            label = parts[0] if parts and re.match(r"^第\s*\S{1,6}\s*章", parts[0]) else ""
         if not label:
             continue
         m = re.match(r"^第\s*(\S{1,6}?)\s*章", label)
@@ -4075,7 +4073,11 @@ def api_delete_raw_batch(conn, payload):
         resolved = [(rel, _safe_raw_path(rel)) for rel in paths]
         if any(not p.is_file() for _, p in resolved):
             return {"error": "文件已不存在，请刷新列表"}
-        signatures = {rel: [p.stat().st_size, p.stat().st_mtime_ns] for rel, p in resolved}
+        # 纳秒时间戳超过 JS 安全整数范围。按十进制字符串做精确往返，保留修改检测。
+        signatures = {}
+        for rel, path in resolved:
+            stat = path.stat()
+            signatures[rel] = [stat.st_size, str(stat.st_mtime_ns)]
     except (ValueError, OSError) as exc:
         return {"error": str(exc)}
     if len({str(p).lower() for _, p in resolved}) != len(resolved):
@@ -5912,14 +5914,17 @@ def api_deck_mark(conn, plan_id, round_, state):
     return study.deck_mark(conn, plan_id, round_, state)
 
 
-def _subject_running() -> str:
+def _subject_running(*, console_links_lookup=False) -> str:
     """有长任务在跑时**不许切库**；返回正在跑的任务名（空串=空闲）。
 
     入库/整理都是几十分钟级的长任务，启动时就已经按**当时那个库**定好了
     路径与连接。跑到一半换库，轻则产物落到别的学科，重则两个学科的数据
     互相污染——这比"切不了"严重得多，所以这里宁可拒绝。
     """
-    if study_console.console.coach_active() and not _console_dashboard.executing_direct:
+    from core import classroom
+    if classroom.running():
+        return "课堂录音或语音组件安装"
+    if study_console.console.coach_active() and not (_console_dashboard.executing_direct or console_links_lookup):
         return "自学教练"
     if study_console.console.background:
         return study_console.console.background
@@ -5965,6 +5970,10 @@ def _reset_subject_caches():
       设计目标，切库就该零加载开销。
     """
     n = {"knowledge": 0, "lkp": 0, "slide": 0}
+    # Subject switching is blocked while ingestion is active. Do not expose
+    # the previous subject's completed file label or failure to the next one.
+    if not progress_mod.snapshot().get("active"):
+        progress_mod.reset()
     knowledge_links_mod.clear_cache()
     with _KNOWLEDGE_LOCK:
         n["knowledge"] = len(_KNOWLEDGE_CACHE)
@@ -6819,6 +6828,8 @@ class Handler(BaseHTTPRequestHandler):
     def _get(self):
         if urlparse(self.path).path.startswith("/api/console/"):
             return self._console_request("GET")
+        if urlparse(self.path).path.startswith("/api/classroom/"):
+            return self._classroom_request("GET")
         if urlparse(self.path).path.startswith("/api/review-selftest/"):
             return self._review_selftest_request("GET")
         return self._dashboard_get()
@@ -6861,7 +6872,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     image = study_coach.source_pdf_page(qs.get("file"), int(qs.get("page", "0")), qs.get("version"),
                                                        json.loads(qs["crop"]) if "crop" in qs else None,
-                                                       preview=preview, raw_dir=raw_dir, log_dir=log_dir)
+                                                       preview=preview, reader=True, raw_dir=raw_dir, log_dir=log_dir)
                 except (ValueError, OSError, RuntimeError) as exc:
                     return self._json({"error": str(exc)}, 404)
                 if qs.get("subject") != subjects_mod.current():
@@ -6933,7 +6944,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/knowledge-links":
                 with _lock:
                     link_db, link_log = Path(config.DB_PATH), Path(config.LOG_DIR)
-                    busy = _subject_running()
+                    busy = _subject_running(console_links_lookup=getattr(self,"_console_links_lookup",False))
                 try:
                     result = knowledge_links_mod.find_links(
                         _int_arg(qs.get("doc_id"), 0), qs.get("kp_id", ""),
@@ -7191,6 +7202,8 @@ class Handler(BaseHTTPRequestHandler):
             u = urlparse(self.path)
             if u.path.startswith("/api/console/"):
                 return self._console_request("POST")
+            if u.path.startswith("/api/classroom/"):
+                return self._classroom_request("POST")
             if u.path.startswith("/api/review-selftest/"):
                 return self._review_selftest_request("POST")
             if u.path.startswith("/api/timetable/") and not study_console.browser_request(self, post=True):
@@ -7679,6 +7692,48 @@ class Handler(BaseHTTPRequestHandler):
             # （卡 C-0108：`core/study.py::enroll_deck` / `deck_mark` 按字节码真值补回）。
             self._json({"error": "未知路径"}, 404)
 
+    def _classroom_request(self, method):
+        from core import class_signals, classroom
+        route = urlparse(self.path)
+        action = route.path.removeprefix("/api/classroom/")
+        media = method == "POST" and action == "import"
+        if (self.public_demo or not study_console.browser_request(self, post=method=="POST" and not media)
+                or media and (self.headers.get_content_type() != "application/octet-stream"
+                              or not self.headers.get("Origin"))):
+            return self._json({"error":"请从本机学习看板使用课堂功能。"}, 403)
+        qs = {k:v[0] for k,v in parse_qs(route.query).items()}
+        subject = qs.get("subject")
+        try:
+            with _lock:
+                if subject != subjects_mod.current():
+                    return self._json({"error":"学科已切换，请刷新后重新选择。"}, 409)
+                if method == "GET" and action=="state":
+                    result = classroom.state(subject)
+                elif method=="POST" and action=="install":
+                    if qs.get("confirmed") != "1":
+                        return self._json({"error":"请确认安装语音组件。"},400)
+                    result = classroom.install(subject)
+                elif method=="POST" and action=="import":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    request = classroom.reserve(subject, qs.get("file"), qs.get("format"), length)
+                elif method=="POST" and action in {"enable","disable","remove","stop","ignore","restore"}:
+                    if action=="stop":
+                        classroom.stop()
+                    else:
+                        class_signals.change(qs.get("id"),action,revision=qs.get("revision"),slot=qs.get("slot"))
+                    result = {"updated":True}
+                else:
+                    return self._json({"error":"未知课堂操作。"},404)
+            if method=="POST" and action=="import":
+                result = classroom.accept(self.rfile,request)
+            return self._json(result)
+        except (TypeError,ValueError) as e:
+            if action=="import":
+                self.close_connection=True
+            return self._json({"error":str(e)},400)
+        except OSError:
+            return self._json({"error":"无法存取本机课堂数据，请检查磁盘空间。"},500)
+
     def _review_selftest_request(self, method):
         route = urlparse(self.path)
         action = route.path.removeprefix("/api/review-selftest/")
@@ -7687,7 +7742,7 @@ class Handler(BaseHTTPRequestHandler):
             if (method, action) == ("GET", "mistakes"):
                 return self._json({"enabled": False, "courses": []})
             return self._json({"error": "请在本机自学教练看板使用课件自测。"}, 403)
-        if action not in (("courses", "state", "attempt", "mistakes", "practice") if method == "GET" else ("start", "submit", "clear")):
+        if action not in (("courses", "state", "attempt", "mistakes", "practice") if method == "GET" else ("start", "submit", "clear", "scoring")):
             return self._json({"error": "未知的课件自测入口。"}, 404)
         try:
             if method == "POST":
@@ -7695,13 +7750,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < length <= 4 * 1024 * 1024:
                     return self._json({"error": "答卷为空或超出提交上限。"}, 413)
                 data = json.loads(self.rfile.read(length),
-                                  object_pairs_hook=_unique_review_fields if action == "clear" else None)
+                                  object_pairs_hook=_unique_review_fields if action in ("clear", "scoring") else None)
                 if not isinstance(data, dict):
                     raise ValueError("自测请求需要是 JSON 对象。")
             else:
                 data = {key: values[0] for key, values in parse_qs(route.query).items()}
             subject = data.get("subject")
             console = study_console.console
+            if action == "scoring":
+                with _lock:
+                    _console_dashboard.same_subject(subject)
+                    with closing(db.connect(immediate=True)) as conn:
+                        current = review_selftest.change_scoring(
+                            conn,data.get("course"),data.get("attempt_id"),data.get("question_id"),data.get("excluded"))
+                        return self._json({"attempt":current})
             if action == "clear":
                 if data.get("scope", "course") != "course":
                     raise ValueError("请选择单份课件清除自测记录。")
@@ -7739,7 +7801,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("已有一条操作台指令正在处理，请完成后重试。")
                 if action == "start":
                     phase = "generating"
-                    job = review_selftest.begin_generation(conn, course)
+                    job = review_selftest.begin_generation(conn, course, limit=data.get('limit', 12))
                 else:
                     phase = "grading"
                     job = review_selftest.begin_grading(conn, course, attempt["id"], data.get("answers"))

@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 from . import config
 
 PROTOCOLS = {"chat": "/chat/completions", "responses": "/responses", "messages": "/messages"}
-SCOPES = ("console", "chat", "preview")
+DEFAULT_SCOPES = ("console", "chat", "preview")
+SCOPES = (*DEFAULT_SCOPES, "knowledge_links")
 _SETTING = "CONSOLE_RELAY"
 _LABELS = {"chat": "OpenAI Chat Completions", "responses": "OpenAI Responses", "messages": "Anthropic Messages"}
 
@@ -94,7 +95,7 @@ class Profile:
     effort: str = ""
     context: int = 131072
     limit: int = 0
-    scopes: tuple[str, ...] = SCOPES
+    scopes: tuple[str, ...] = DEFAULT_SCOPES
     revision: str = ""
 
     @property
@@ -158,7 +159,7 @@ def _profile(data, saved, *, purpose):
         return Profile(base, protocol, "", key)
     if protocol == "auto" and purpose == "save":
         raise RelayError("请先检测协议，或手动选择中转站支持的协议。")
-    scopes = data.get("scopes", list(SCOPES))
+    scopes = data.get("scopes", list(DEFAULT_SCOPES))
     if not isinstance(scopes, list) or not scopes or any(v not in SCOPES for v in scopes):
         raise RelayError("请至少选择一项使用中转站的功能。")
     effort = data.get("effort", "")
@@ -180,7 +181,7 @@ def active(scope):
         return None
     with config._SETTINGS_LOCK:
         saved = _stored()
-        if saved.get("enabled") is not True or scope not in saved.get("scopes", SCOPES):
+        if saved.get("enabled") is not True or scope not in saved.get("scopes", DEFAULT_SCOPES):
             return None
         # Saved keys can be used only with the destination they were saved for.
         if not saved.get("key") or not saved.get("revision") or saved.get("key_for") != saved.get("base"):

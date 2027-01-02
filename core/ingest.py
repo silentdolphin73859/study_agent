@@ -88,6 +88,7 @@ def has_chapter_index(folder: str, row, kind: str = "") -> bool:
 
 def _referenced_pdf_chunks(conn, doc_id: int) -> list:
     from .share_content import has_table
+    from .textbook import indexed_rows
 
     has_questions = has_table(conn, "question_bank_items") and conn.execute(
         "SELECT 1 FROM question_bank_items WHERE doc_id=? LIMIT 1", (doc_id,)).fetchone()
@@ -97,11 +98,12 @@ def _referenced_pdf_chunks(conn, doc_id: int) -> list:
         "EXISTS(SELECT 1 FROM mistakes m WHERE m.chunk_id=c.id)) LIMIT 1", (doc_id,)).fetchone()
     if not (has_questions or has_sources):
         return []
+    cursor = conn.execute(
+        "SELECT c.text,c.heading_path,c.source_ref,c.ord FROM chunks c "
+        "JOIN embeddings e ON e.chunk_id=c.id WHERE c.doc_id=? ORDER BY c.ord,c.id", (doc_id,))
     return [chunk_mod.Chunk(text=r["text"], heading_path=r["heading_path"] or "",
                             source_ref=r["source_ref"] or "", ord=r["ord"])
-            for r in conn.execute(
-                "SELECT c.text,c.heading_path,c.source_ref,c.ord FROM chunks c "
-                "JOIN embeddings e ON e.chunk_id=c.id WHERE c.doc_id=? ORDER BY c.ord,c.id", (doc_id,))]
+            for r in indexed_rows(conn, doc_id, cursor)]
 
 
 # ---------------------------------------------------------------- 整页切块
@@ -862,7 +864,7 @@ def ingest_file(conn: sqlite3.Connection, path: Path, force: bool = False,
         from . import textbook as _tb
 
         progress.stage("识别章节", note="书眉 + 章号单调（零模型调用）")
-        chapters = _tb.detect_chapters(res.blocks, book_title=title)
+        chapters = _tb.detect_chapters(res.blocks, book_title=title, allow_excerpt=not exam_material)
         if kind == "pdf":
             nums = set(chapters.numbers())
             toc, _ = _tb._parse_toc(res.blocks)

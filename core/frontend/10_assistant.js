@@ -467,9 +467,11 @@ async function refreshChatAvailability(){
 let chatStatusRequest = 0;
 
 async function viewAssistant(){
+  const pageActive = activeView.bind(null,'assistant',navigationEpoch);
   let docs = [];
   try { docs = (await api('/api/docs')).documents || []; } catch(e){}
 
+  if (!pageActive()) return;
   const hist = CHAT.msgs.map((m, i) => `
     <div class="msg ${m.role === 'user' ? 'user' : 'ai'}">
       <div class="who">${m.role === 'user' ? '我' : 'AI'}</div>
@@ -522,6 +524,7 @@ async function viewAssistant(){
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
     });
     await refreshChatAvailability();
+  if (!pageActive()) return;
     if (!ta.disabled && !CHAT.msgs.length && !document.querySelector('dialog[open]')) safeFocus(ta);
   }
   const th = $('#thread');
@@ -635,6 +638,7 @@ function evPopClose(){
     // 会继承"知识点弹窗"的居中身份，或者监听越挂越多。
     EVPOP.dataset.kpPop = '';
     EVPOP._kpPosition = null;
+    EVPOP._citePosition = null;
     EVPOP._kpDrag = null;
     EVPOP.classList.remove('kp-dragging');
     if (EVPOP._resizeH) {
@@ -673,6 +677,13 @@ function evPopScroll(e){
   if (Date.now() < (UI_PERSIST.holdUntil || 0)) return;
   if (document.querySelector('.modal.on, dialog[open]')) return;
   if (EVPOP && e && e.target && EVPOP.contains(e.target)) return;
+  // A long reply can scroll just before a click. The queued scroll event may
+  // arrive after placement. Close only when the actual citation moved.
+  const mark = EVPOP?._citePosition;
+  if (mark?.el?.isConnected && EVPOP.dataset.kpPop !== '1'){
+    const now = mark.el.getBoundingClientRect();
+    if (Math.abs(now.left-mark.left)<1 && Math.abs(now.top-mark.top)<1) return;
+  }
   evPopClose();
 }
 
@@ -724,6 +735,7 @@ function evPopPlace(el){
   const availW = Math.max(120, vw - pad * 2);
   const availH = Math.max(120, vh - pad * 2);
   const isKp = d.dataset.kpPop === '1';
+  d._citePosition = !isKp && c ? {el,left:c.left,top:c.top} : null;
   d.style.width = isKp ? Math.min(availW, vw * KPW.width / 100) + 'px' : '';
   d.style.height = isKp ? Math.min(availH, vh * KPW.height / 100) + 'px' : '';
   if (isKp){ d.style.maxWidth = availW + 'px'; d.style.maxHeight = availH + 'px'; }

@@ -6,8 +6,8 @@ function mmLinkEvidence(items){
     return '<div class="mm-link-no-source">暂无可读取的原始出处，请查看原课件。</div>';
   return items.map(e => '<div class="mm-link-quote">' +
     '<div class="mm-link-quote-label">' + esc(e.page || '页码未知') +
-    (e.image_description ? ' · 机器识图描述' : ' · 课件文字') +
-    (e.sparse ? ' · 原文较少' : '') + '</div>' +
+    ' · ' + (e.source_type==='textbook' ? '教材' : '课件') + (e.image_description ? ' · 机器识图描述' : '文字') +
+    (e.partial_excerpt ? ' · 相关节选' : '') + (e.sparse ? ' · 原文较少' : '') + '</div>' +
     '<div>' + mdToHtml(e.excerpt || '') + '</div>' +
     '<button class="text-btn" data-mm-link-source="' + Number(e.chunk_id) + '">查看出处</button></div>').join('');
 }
@@ -23,11 +23,11 @@ function mmLinkCard(point, isBridge, key){
   const term = (point.shared_terms || []).filter(Boolean).slice(0, 3);
   return '<article class="mm-link-card">' +
     '<div class="mm-link-card-head"><div><div class="mm-link-doc">' + esc(point.doc_title || '课件') +
-    '</div><b>' + esc(point.name || '') + '</b></div>' + mmLinkPointButton(point) + '</div>' +
+    '</div><b>' + coachInline(point.name || '') + '</b></div>' + mmLinkPointButton(point) + '</div>' +
     (isBridge && bridge ? '<div class="mm-link-bridge">经过本课件的 ' +
-      '<b>' + esc(bridge.name || '') + '</b> 发现这条线索 ' + mmLinkPointButton(bridge, '查看中间点') +
+      '<b>' + coachInline(bridge.name || '') + '</b> 发现这条线索 ' + mmLinkPointButton(bridge, '查看中间点') +
       '<div class="small muted">中间点与当前点属于同一目录，具体关系需核对原文。</div></div>' : '') +
-    (term.length ? '<div class="mm-link-shared">共同提及：' + term.map(esc).join('、') + '</div>' : '') +
+    (term.length ? '<div class="mm-link-shared">共同提及：' + term.map(t=>coachInline(t)).join('、') + '</div>' : '') +
     '<div class="mm-link-summary">' + mdToHtml(point.summary || '') + '</div>' +
     (point.insufficient || point.doc_partial ? '<div class="mm-link-warning">该资料或知识点的内容不完整，请结合原课件确认。</div>' : '') +
     '<details class="mm-link-evidence"><summary>查看来源材料</summary>' +
@@ -52,7 +52,7 @@ function mmLinkRender(data){
   return html;
 }
 
-async function mmLinksToggle(d){
+async function mmLinksToggle(d, restore=null){
   const box = document.getElementById('mmkp-links');
   const btn = document.getElementById('mmkp-links-btn');
   if (!box || !btn) return;
@@ -81,7 +81,19 @@ async function mmLinksToggle(d){
       button.onclick = () => {
         const kp = button.dataset.mmLinkKp, doc = Number(button.dataset.mmLinkDoc);
         if (String(kp).startsWith('coach-')){
-          openCoachReader('', 'lecture', kp, doc).catch(error=>toast(error.message));
+          const source = data.source;
+          const origin = source?.kp_id?.startsWith('coach-') && evPopEl().classList.contains('coach-kp-popup');
+          const trail = origin ? (box.coachPath || []).slice(-11) : [];
+          if (origin) {
+            const entry = button.closest('.mm-link-card');
+            const clicked = entry?.querySelector('[data-mm-link-analyze]');
+            const point = [...(data.direct || []), ...(data.bridges || [])].find(p =>
+              p.kp_id === kp && p.doc_id === doc && !p.bridge) || null;
+            trail.push({doc:did, kp:kid, title:source.name, page:source.pages?.[0], subject:SUBJ.cur,
+              targetDoc:doc, targetKp:kp, sourceVersion:source.version, targetVersion:point?.version,
+              priorResult:point && clicked?.lastAnalysis, showEvidence:!!entry?.querySelector('.mm-link-evidence[open]')});
+          }
+          openCoachReader('', 'lecture', kp, doc, true, trail).catch(error=>toast(error.message));
         } else {
           if (evPopEl().classList.contains('coach-kp-popup')) evPopClose();
           evPopEl().dataset.kpPop = '1';
@@ -102,6 +114,24 @@ async function mmLinksToggle(d){
     const body = document.getElementById('mmkp-body');
     if (body && body.contains(box))
       body.scrollTop += box.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    if (restore && restore.subject===SUBJ.cur && restore.kp===kid && restore.doc===did) {
+      const button = [...box.querySelectorAll('[data-mm-link-doc]')].find(b =>
+        Number(b.dataset.mmLinkDoc)===restore.targetDoc && b.dataset.mmLinkKp===restore.targetKp);
+      if (!button) return;
+      const card = button.closest('.mm-link-card');
+      const detail = card.querySelector('.mm-link-evidence');
+      if (detail && restore.showEvidence) detail.open=true;
+      const point = data.direct?.find(p=>p.doc_id===restore.targetDoc && p.kp_id===restore.targetKp);
+      if (restore.priorResult && data.source.version===restore.sourceVersion &&
+          point?.version && point.version===restore.targetVersion &&
+          !card.querySelector('.mm-link-bridge')) {
+        const trigger = card.querySelector('[data-mm-link-analyze]');
+        trigger.lastAnalysis=restore.priorResult;
+        mmShowLinkAnalysis(card.querySelector('.mm-link-ai-content'), trigger.lastAnalysis);
+      }
+      button.scrollIntoView({block:'nearest'});
+      button.focus({preventScroll:true});
+    }
   } catch(e){
     if (request === MMLINKS_REQUEST && box === document.getElementById('mmkp-links')) {
       box.innerHTML = '<div class="mm-link-empty">' + esc(e.message || '暂时无法读取联系') + '</div>';
@@ -126,7 +156,7 @@ function mmLinkOfferAnalysis(data, button, box, did, kid){
   const settings = data.analysis || {};
   const cap = Number(settings.max_tokens || 0);
   area.innerHTML = '<div class="mm-link-ai-confirm"><b>确认使用 AI 分析？</b>' +
-    '<p>将两侧少量出处文字发送给 ' + esc(settings.model || '知识点设置中的模型') +
+    '<p>将两侧少量出处文字发送给 ' + (settings.relay?'已选中转站的 ':'') + esc(settings.model || '知识点设置中的模型') +
     '，调用 1 次，可能产生费用。' +
     (cap ? '输出上限 ' + cap + ' tokens。' : '当前未设置输出上限。') +
     '离开页面不会取消已发送的请求。</p>' +
@@ -145,17 +175,8 @@ function mmLinkOfferAnalysis(data, button, box, did, kid){
           settings_signature:settings.signature, confirmed:true})
       });
       if (!document.body.contains(area)) return;
-      if (!result.related){
-        area.innerHTML = '<div class="mm-link-ai-result"><b>暂未确认明确联系</b>' +
-          mdToHtml(result.reason || '现有材料不足。') + '</div>';
-      } else {
-        area.innerHTML = '<div class="mm-link-ai-result"><b>' + esc(result.relation || '关联分析') +
-          '</b>' + mdToHtml(result.explanation || '') + '<details><summary>查看两侧引文</summary>' +
-          '<p>当前材料：' + esc(result.source_quote || '') + '</p><p>关联材料：' +
-          esc(result.target_quote || '') + '</p></details>' +
-          (result.caution ? '<p class="small muted">' + esc(result.caution) + '</p>' : '') +
-          '<div class="small muted">' + esc(result.note || '请结合上下文判断。') + '</div></div>';
-      }
+      button.lastAnalysis = result;
+      mmShowLinkAnalysis(area,result);
       evPopPlace(MMPOP.anchor || evPopEl());
     } catch(e){
       if (document.body.contains(area))
@@ -168,3 +189,16 @@ function mmLinkOfferAnalysis(data, button, box, did, kid){
   evPopPlace(MMPOP.anchor || evPopEl());
 }
 
+function mmShowLinkAnalysis(area, result){
+  if (!result.related){
+    area.innerHTML = '<div class="mm-link-ai-result"><b>暂未确认明确联系</b>' +
+      mdToHtml(result.reason || '现有材料不足。') + '</div>';
+  } else {
+    area.innerHTML = '<div class="mm-link-ai-result"><b>' + esc(result.relation || '关联分析') +
+      '</b>' + mdToHtml(result.explanation || '') + '<details><summary>查看两侧引文</summary>' +
+      '<p>当前材料：' + esc(result.source_quote || '') + '</p><p>关联材料：' +
+      esc(result.target_quote || '') + '</p></details>' +
+      (result.caution ? '<p class="small muted">' + esc(result.caution) + '</p>' : '') +
+      '<div class="small muted">' + esc(result.note || '请结合上下文判断。') + '</div></div>';
+  }
+}

@@ -89,9 +89,10 @@ function noteSelectVisible(){
 async function noteDeleteSelected(){
   const expected_subject = NOTES_PAGE_SUBJECT;
   if (!expected_subject) return toast('学科信息尚未加载，请刷新页面');
-  const files = [...document.querySelectorAll('#view .nt-delete-cb:checked')].map(x => x.value);
+  const files = [...document.querySelectorAll('#view .nt-delete-cb:checked')]
+    .filter(x=>x.closest('.nt-note')?.getClientRects().length).map(x=>x.value);
   if (!files.length) return toast('请先选择笔记');
-  if (!await confirmBox('删除笔记？', `将永久删除选中的 ${files.length} 篇笔记，无法撤销。`)) return;
+  if (!await confirmBox('删除笔记？', `将永久删除当前可见且选中的 ${files.length} 篇笔记，无法撤销。`)) return;
   try {
     const r = await api('/api/notes/delete', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({files, confirm:true, expected_subject})});

@@ -15,3 +15,10 @@
 
 Windows x64 压缩包附带 [Astral Python Build Standalone 的 CPython 3.13.18](https://github.com/astral-sh/python-build-standalone/releases/tag/20261208) 和 [Node.js 24.9.0](https://nodejs.org/en/blog/release/v24.9.0)，原发行物的许可证随各自运行时提供。运行 `install.cmd` 时另行下载应用依赖、Harness 和嵌入模型。另行制作含第三方依赖的安装包或提供托管服务时，请分别遵守适用许可，特别是 PyMuPDF 的许可和再分发条件。
 
+## 可选的本地语音组件
+
+用户选择「安装本地语音组件」后才从上游下载，源码及完整包均不包含这些权重或二进制库。
+
+- SenseVoiceSmall 由 [SenseVoice 团队](https://github.com/QwenAudio/SenseVoice)提供，采用 [FunASR 模型开源许可协议 v1.1 及 SenseVoiceSmall 说明](https://github.com/QwenAudio/SenseVoice/blob/995f3f014d60436dd3f0272b1cad4daa6a46d35c/MODEL_LICENSE.md)。本项目使用 [csukuangfj 的 ONNX 量化版本](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07)。
+- [Silero VAD](https://github.com/snakers4/silero-vad) 使用 MIT 许可。[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 使用 Apache-2.0 许可。
+- [PyAV](https://github.com/PyAV-Org/PyAV) 使用 BSD-3-Clause 许可，音频库及其 FFmpeg 依赖适用各自的许可。请参阅所安装发行物中的声明。

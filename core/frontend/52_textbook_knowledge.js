@@ -159,6 +159,11 @@ function bookAddPages(out, val){
     });
     return;
   }
+  if (/^\s*\d+\s*$/.test(String(val))) {
+    const n = Number(val);
+    if (n > 0 && !out.includes(n)) out.push(n);
+    return;
+  }
   bookParsePages(val).forEach(p => { if (out.indexOf(p) < 0) out.push(p); });
 }
 
@@ -196,6 +201,7 @@ async function bookResolvePointPages(point){
   if (BOOKPOP.resolving[point.id]) return;
   BOOKPOP.resolving[point.id] = true;
   const ids = (point.source_ids || []).slice(0, 3);
+  const cache = BOOKPOP.pages;
   const pages = [];
   for (const id of ids){
     let ps = BOOKPOP.chunkPages[id];
@@ -206,6 +212,7 @@ async function bookResolvePointPages(point){
                     (((d && d.context) || [])[0] || {}).ref || '';
         ps = bookParsePages(ref);
       } catch(e){ ps = []; }
+      if (BOOKPOP.pages !== cache || !BOOKPOP.open) return;
       BOOKPOP.chunkPages[id] = ps;
     }
     ps.forEach(p => { if (pages.indexOf(p) < 0) pages.push(p); });
@@ -222,8 +229,8 @@ function bookEnsurePages(point){
   if (BOOKPOP.pages[point.id] !== undefined) return BOOKPOP.pages[point.id];
   const sync = bookPointPagesSync(point);
   if (sync.length){ BOOKPOP.pages[point.id] = sync; return sync; }
-  BOOKPOP.pages[point.id] = [];
   if ((point.source_ids || []).length) bookResolvePointPages(point);
+  else BOOKPOP.pages[point.id] = [];
   return [];
 }
 
@@ -239,7 +246,7 @@ function bookPageLabel(pages){
 }
 
 function bookWindowShellHtml(){
-  return `<div class="mmkp-shell">
+  return `<div class="mmkp-shell bookkp-shell">
     <aside class="mmkp-side" id="bookkp-side"><div class="mms-empty">左栏目录加载中…</div></aside>
     <div class="mmkp-main">
       <div class="ph">
@@ -357,7 +364,8 @@ function bookWindowPaint(){
   if (pages.length && pages.indexOf(BOOKPOP.page) < 0) BOOKPOP.page = pages[0];
   const n = BOOKPOP.points.length;
   const body = document.getElementById('bookkp-body');
-  const oldScroll = body ? body.scrollTop : 0;
+  const oldScroll = body?.dataset.point === String(point.id) ? body.scrollTop : 0;
+  if (body) body.dataset.point = String(point.id);
 
   const loc = document.getElementById('bookkp-loc');
   if (loc) loc.innerHTML = `${mdInline(point.title)} <span class="badge">教材知识点</span>`;
@@ -416,6 +424,8 @@ function bookWindowPaint(){
 function bookmarkClickDir(idx){
   if (!BOOKPOP.open || !(idx >= 0)) return;
   BOOKPOP.idx = idx; BOOKPOP.page = 0;
+  BOOKPOP.sideOpen = false;
+  evPopEl().classList.remove('mm-tree-open');
   bookWindowPaint();
 }
 

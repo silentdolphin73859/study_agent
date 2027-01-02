@@ -82,7 +82,11 @@ def catalog(db_path, raw_dir, notes_dir=None):
     with _open_db(db_path) as conn:
         docs = _documents(conn) if conn and share_content.has_table(conn, "documents") else []
         points = _points(conn)
-    return {"documents": [{k: row[k] for k in ("id", "title", "kind", "role")} for row in docs],
+        coach_ids = set()
+        if conn and share_content.has_table(conn, "study_coach_outputs"):
+            coach_ids = {row[0] for row in conn.execute("SELECT DISTINCT document_id FROM study_coach_outputs")}
+    return {"documents": [{**{k: row[k] for k in ("id", "title", "kind", "role")},
+                           "has_coach_sources": row["id"] in coach_ids} for row in docs],
             "raw_files": list(_files(raw_dir)), "notes": list(_notes(notes_dir)),
             "points": [{"id": row["id"], "title": row["name"]} for row in points]}
 
@@ -201,7 +205,10 @@ def export_collection(*, db_path, log_dir, raw_dir, root, subject, whole, select
                     if included in raw:
                         raw.pop(included)
                         total -= 1
-                if with_original and not whole and any(
+                # Only a full-document selection may add its raw lecture sources.
+                # Partial selections retain the section text and portable references.
+                # Explicitly selected standalone raw files are handled above.
+                if with_original and not whole and child_ids is None and any(
                         child["kind"].startswith("coach_") for child in item["children"]):
                     for file, path in _coach_source_files(doc_zip, available_raw).items():
                         if file not in nested_originals and file not in raw:
@@ -239,6 +246,7 @@ def export_collection(*, db_path, log_dir, raw_dir, root, subject, whole, select
                     raise share.ShareError("保存的知识点清单超过 64 MB，请分批导出")
                 entries.append({"name": POINTS, "kind": "points", "sha256": digest})
             manifest = {"format": FORMAT, "format_version": VERSION, "title": title,
+                        "board_id": share_content.board_id(root),
                         "subject": subject, "scope": result["scope"], "created_at": share._iso(share._now()),
                         "exported_by": exported_by, "note": note, "entries": entries}
             share._put_text(archive, share.MANIFEST, share_content.canonical(manifest))
@@ -455,16 +463,41 @@ def _copy_raw(entry, path, action, content=None):
     return "imported", path
 
 
-def _relink_coach_files(conn, imported, mapped):
-    if not imported or not mapped or not share_content.has_table(conn, "study_coach_outputs"):
+def _relink_coach_files(conn, imported, mapped, *, board_id=None):
+    if not mapped:
         return
+    # A point can arrive first and the requested original in a later raw-only
+    # collection. Never infer a match across boards from a file name alone.
+    candidates = set(imported)
+    valid_board = isinstance(board_id, str) and re.fullmatch(r"[0-9a-f]{32}", board_id)
+    if share_content.has_table(conn, "question_bank_items"):
+        question_docs = set(imported)
+        if valid_board:
+            question_docs.update(r[0] for r in conn.execute(
+                "SELECT DISTINCT q.doc_id FROM question_bank_items q JOIN documents d ON d.id=q.doc_id "
+                "WHERE json_valid(d.extra) AND json_extract(d.extra,'$.shared_from.board_id')=?", (board_id,)))
+        with conn:
+            for doc_id in question_docs:
+                share_content.relink_question_files(conn, doc_id, mapped)
+    if not share_content.has_table(conn, "study_coach_outputs"):
+        return
+    if valid_board:
+        candidates.update(r[0] for r in conn.execute(
+            "SELECT DISTINCT c.document_id FROM study_coach_outputs c "
+            "JOIN documents d ON d.id=c.document_id WHERE json_valid(d.extra) "
+            "AND json_extract(d.extra,'$.shared_from.board_id')=?", (board_id,)))
     scopes = {}
     for (relative, _), (actual, _) in mapped.items():
         scopes.setdefault(relative, set()).add(actual)
     with conn:
-        for ident in imported:
+        for ident in candidates:
             for row in conn.execute("SELECT chapter,kind,payload FROM study_coach_outputs WHERE document_id=?", (ident,)):
                 sections = json.loads(row["payload"])
+                if ident not in imported and not any(
+                        (str(ref.get("file")), str(ref.get("version"))) in mapped
+                        for section in sections
+                        for ref in [section.get("slide"), *(section.get("refs") or [])] if isinstance(ref, dict)):
+                    continue
                 modified = False
                 for section in sections:
                     for ref in [section.get("slide") or {}, *(section.get("refs") or [])]:
@@ -534,7 +567,8 @@ def import_collection(zip_path, *, db_path, log_dir, raw_dir, root, notes_dir=No
                 done += 1
             with _open_db(db_path) as conn:
                 if conn is not None:
-                    _relink_coach_files(conn, imported, versions)
+                    _relink_coach_files(conn, imported, versions,
+                                        board_id=manifest.get("board_id") if conflict_action != "skip" else None)
                 for entry, path, source in notes:
                     share._ipc(progress, "import_collection", done, total)
                     try:
@@ -552,6 +586,16 @@ def import_collection(zip_path, *, db_path, log_dir, raw_dir, root, notes_dir=No
     except (ValueError, RuntimeError, OSError, zipfile.BadZipFile) as exc:
         raise share.ShareError(f"无法导入学科分享包：{exc}") from exc
     counts = {status: sum(row["status"] == status for row in results) for status in ("imported", "skipped", "failed")}
-    return {"scope": manifest.get("scope"), "status": "partial" if counts["failed"] else "imported",
+    reports = [r["content_report"] for r in results if r.get("content_report")]
+    children = {key: sum(report[key] for report in reports) for key in ("success", "skipped", "unclassified")}
+    locations = {}
+    for report in reports:
+        for location, count in report["locations"].items():
+            locations[location] = locations.get(location, 0) + count
+    if children["unclassified"]:
+        warnings.append(f'有 {children["unclassified"]} 项子内容尚未归位。请展开逐项导入结果查看原因。')
+    partial = counts["failed"] or children["unclassified"]
+    return {"scope": manifest.get("scope"), "status": "partial" if partial else "imported",
+            "content_report": {**children, "locations": locations},
             "title": manifest.get("title"), "counts": counts, "results": results,
             "points": point_report, "warnings": warnings}

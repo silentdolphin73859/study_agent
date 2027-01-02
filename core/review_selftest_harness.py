@@ -3,7 +3,7 @@
 from pathlib import Path
 from threading import RLock
 
-from core import prompt_settings, review_selftest
+from core import prompt_settings, review_selftest, review_scope
 
 
 _SKILL_FILE = (Path(__file__).resolve().parents[1] / "tools" / "study_console"
@@ -14,14 +14,16 @@ _SUBMIT_BATCH_SIZE = 24
 _ACTIVE_PHASES = {"generating", "grading"}
 _STALE_MESSAGE = "操作台任务已中断，可以重试。"
 _QUESTION_FIELDS = {"point_id": {"type": "string"}, "prompt": {"type": "string"},
-                    "answer": {"type": "string"}}
+                    "answer": {"type": "string"},
+                    "answer_kind":{"type":"string","enum":list(review_scope.ANSWER_KINDS),
+                                   "description":"学生可见的作答层级。仅在题干未明确且有助消歧时填写。"}}
 _MARK_FIELDS = {"question_id": {"type": "string"}, "correct": {"type": "boolean"},
                 "note": {"type": "string"}}
 _SYSTEM_PREFIX = "你是看板操作台的课程复习助手。先调用原生 skill 工具加载 course-review-selftest。"
 _SYSTEM_SUFFIX = "只用本会话的 review 工具。\n\n{guidance}"
 _GENERATE_PROMPT = _SYSTEM_PREFIX + "为本次课件自测生成填空题。" + _SYSTEM_SUFFIX
 _GRADE_PROMPT = _SYSTEM_PREFIX + "批改本次课件自测的已提交答卷。" + _SYSTEM_SUFFIX
-_GENERATE_USER = "为我生成一份覆盖{title}所有知识点的自测题，题型全部为填空题"
+_GENERATE_USER = "请为《{title}》生成本轮核心知识点填空自测，只覆盖 review_status 指定的入选点，每点一题。"
 _GRADE_USER = "请批改我提交的《{title}》自测填空题，并指出本次不够熟悉的知识点。"
 
 
@@ -50,14 +52,20 @@ class ReviewTask:
         self.questions = job.get("questions", [])
         self.answers = job.get("answers", {})
         self.weak_points = job.get("weak_points", [])
+        self.scope = job.get("scope") or {}
+        self.point_map = {point["point_id"]: point for point in self.points}
         self.lock = RLock()
         self.finished = False
         self.result = []
         self.opened = set()
         self.staged = {}
+        self.question_frames = []
+        self.rejected_once = set()
+        self.skipped = set()
         self.generating = phase == "generating"
         self.key_field = "point_id" if self.generating else "question_id"
         self.fields = _QUESTION_FIELDS if self.generating else _MARK_FIELDS
+        self.required = [k for k in self.fields if k != "answer_kind"]
         self._guidance = _review_guidance()
         if self.generating:
             self.entities = {point["point_id"]: point["title"] for point in self.points}
@@ -73,7 +81,10 @@ class ReviewTask:
             body = point["body"]
             parts = [body[i:i + _POINT_PART_SIZE] for i in range(0, len(body), _POINT_PART_SIZE)] or [""]
             for index, part in enumerate(parts, 1):
-                yield {**point, "body": part, "part": index, "parts": len(parts)}
+                readable = {k: point[k] for k in ("point_id", "title", "chapter", "document_id", "review_mode",
+                                                 "evidence_only", "required_term", "question_focus", "cause_term",
+                                                 "slide_start", "slide_end") if k in point}
+                yield {**readable, "body": part, "part": index, "parts": len(parts)}
 
     def prompt(self):
         prompt_id, default = (("review_generate", _GENERATE_PROMPT) if self.generating
@@ -82,7 +93,11 @@ class ReviewTask:
 
     def user_prompt(self):
         if self.generating:
-            return prompt_settings.render("review_generate_user", _GENERATE_USER, title=self.title)
+            user = prompt_settings.render("review_generate_user", _GENERATE_USER, title=self.title)
+            if self.scope:
+                user += (f"\n本轮选自 {self.scope['total']} 个精讲条目，实际只出 {len(self.points)} 题。"
+                         "覆盖范围以工具返回的 point_id 为准，不补出其他页。")
+            return user
         return prompt_settings.render("review_grade_user", _GRADE_USER, title=self.title)
 
     def tools(self):
@@ -93,18 +108,19 @@ class ReviewTask:
             _tool("review_stage", "提交一批考题或批改结果",
                   {"items": {"type": "array", "minItems": 1, "maxItems": _SUBMIT_BATCH_SIZE,
                              "items": {"type": "object", "properties": self.fields,
-                                       "required": list(self.fields), "additionalProperties": False}}},
+                                       "required": self.required, "additionalProperties": False}}},
                   ("items",)),
             _tool("review_finish", "核对完整覆盖和数据格式，确认本次成果可保存"),
         ]
 
     def _status(self):
-        missing = [(key, title) for key, title in self.entities.items() if key not in self.staged]
+        missing = [(key, title) for key, title in self.entities.items()
+                   if key not in self.staged and key not in self.skipped]
         return {"phase": self.phase, "course": self.title, "total": len(self.entities),
                 "rows_read": len(self.opened), "source_rows": len(self.rows),
-                "remaining": len(missing),
+                "remaining": len(missing), "skipped": len(self.skipped),
                 "next_items": [{self.key_field: key, "knowledge_point": title} for key, title in missing[:24]],
-                **({"weak_points": self.weak_points} if self.generating else {})}
+                **({"weak_points": self.weak_points, "scope": self.scope} if self.generating else {})}
 
     def _read_batch(self, offset):
         if type(offset) is not int or not 0 <= offset < len(self.rows):
@@ -125,13 +141,13 @@ class ReviewTask:
             raise ValueError(f"每批提交 1–{_SUBMIT_BATCH_SIZE} 条。")
         batch = {}
         for item in items:
-            if not isinstance(item, dict) or set(item) != self.fields.keys():
+            if not isinstance(item, dict) or not set(self.required) <= item.keys() <= self.fields.keys():
                 raise ValueError("提交的字段与本阶段的工具要求不符。")
             key = item[self.key_field]
             if not isinstance(key, str) or key not in self.entities:
                 raise ValueError("提交的知识点或题号不属于本次自测。")
-            for field, schema in self.fields.items():
-                value = item[field]
+            for field, value in item.items():
+                schema = self.fields[field]
                 if schema["type"] == "boolean":
                     if type(value) is not bool:
                         raise ValueError("correct 必须是布尔值。")
@@ -140,9 +156,35 @@ class ReviewTask:
             if not self.generating and key in batch:
                 raise ValueError("一批批改结果中不能重复提交同一题号。")
             batch.setdefault(key, []).append(item)
+        rejected = []
+        if self.generating and self.scope:
+            # Keep valid siblings and allow one rewrite. Repeatedly unsafe items cannot
+            # hold an otherwise usable test open or replace an already accepted question.
+            prompts = {group[0]["prompt"].strip() for group in self.staged.values()}
+            for key, group in list(batch.items()):
+                if key in self.skipped or key in self.staged:
+                    del batch[key]
+                    continue
+                try:
+                    question = review_selftest.check_generation([self.point_map[key]], group)[0]
+                    prompt = question["prompt"]
+                    if prompt in prompts:
+                        raise ValueError("题干与已通过的题目相同，请换一个考查角度。")
+                    frame = review_scope.question_frame(prompt, question["answer"])
+                    review_scope.check_against_sheet(frame, self.question_frames)
+                    self.question_frames.append(frame)
+                    prompts.add(prompt)
+                except ValueError as error:
+                    if key in self.rejected_once:
+                        self.skipped.add(key)
+                    else:
+                        self.rejected_once.add(key)
+                        rejected.append({"point_id": key, "reason": str(error)})
+                    del batch[key]
         self.staged.update(batch)
-        return {"accepted": len(items), "covered": len(self.staged),
-                "remaining": len(self.entities) - len(self.staged)}
+        return {"accepted": sum(len(group) for group in batch.values()), "covered": len(self.staged),
+                "remaining": len(self.entities) - len(self.staged) - len(self.skipped),
+                "skipped": len(self.skipped), "rejected": rejected}
 
     def invoke(self, name, args, _conn):
         if name == "review_status" and not args:
@@ -159,7 +201,10 @@ class ReviewTask:
                 raise ValueError(f"还有资料未读，请从 offset={offset} 继续。")
             entries = [entry for key in self.entities for entry in self.staged.get(key, ())]
             if self.generating:
-                review_selftest.check_generation(self.points, entries)
+                usable = [point for point in self.points if point["point_id"] not in self.skipped]
+                if not usable:
+                    raise ValueError("本轮所有题目均未通过质量检查，请补充有明确依据的精讲后重试。")
+                review_selftest.check_generation(usable, entries)
             else:
                 review_selftest.check_grading(self.questions, self.answers, entries)
             self.result = entries
@@ -169,7 +214,7 @@ class ReviewTask:
 
     def commit(self, conn):
         if self.generating:
-            return review_selftest.complete_generation(conn, self.attempt_id, self.result)
+            return review_selftest.complete_generation(conn, self.attempt_id, self.result, skipped=self.skipped)
         return review_selftest.complete_grading(conn, self.attempt_id, self.result)
 
 

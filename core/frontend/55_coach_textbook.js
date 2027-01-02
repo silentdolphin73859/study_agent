@@ -1,7 +1,15 @@
 // Link only page references in the rendered reading view. Exported Markdown stays portable.
-function coachTextbookPageMatches(text, before='', hasBookRef=false){
+// A complete parenthetical citation followed by a change of clause does
+// not set the source of every later bare page number in that sentence.
+function coachCitationScope(before){
+  const clean=before.replace(/[（(][^（）()\n]*?(?:教材|课本|原书|印刷页|课件|幻灯片|PPTX?|PDF|试卷|习题集|考试资料)[^（）()\n]*[）)](?=\s*(?:[—–，,：:]|--))/gi,' ');
+  const split = /[。！？；;\n]/u;
+  const text = clean.split(split).at(-1);
+  return {text, detached:text!==before.split(split).at(-1)};
+}
+function coachTextbookPageMatches(text, before='', hasBookRef=false, slideContext=false, examContext=false){
   const page = /(?<tag>(?:教材|课本|原书)\s*(?:第|页(?:码)?)?|(?:印刷|纸质)页(?:码)?|书页(?:码)?|PDF\s*(?:物理页(?:码)?|页码|第|pp?\.?)?|pp?\.|第)\s*[:：]?\s*(?<start>\d{1,5})(?:\s*(?:[-–—−~～至到]|\bto\b)\s*(?:pp?\.\s*)?(?<end>\d{1,5}))?\s*(?<unit>页)?/gi;
-  const source = /教材|课本|原书|课件|幻灯片|PPTX?|试卷|习题集|考试资料/gi;
+  const source = /教材|课本|原书|课件|幻灯片|PPTX?|试卷|习题集|习题册|练习册|题册|题库|考试资料|参考答案/gi;
   const isBook = label=>/^(教材|课本|原书)$/.test(label);
   const matches = [];
   for(const m of text.matchAll(page)){
@@ -9,11 +17,22 @@ function coachTextbookPageMatches(text, before='', hasBookRef=false){
     const first = Number(start), last = Number(end || start);
     if(!first || last<first || last-first>=50 || (tag==='第' && !unit)) continue;
     if((/^p/i.test(tag) && !/^pdf/i.test(tag)) && /[A-Za-z0-9]/.test(text[m.index-1] || '')) continue;
-    const clause = (before+text.slice(0,m.index)).split(/[。！？；;\n]/u).at(-1);
+    const clause = coachCitationScope(before+text.slice(0,m.index)).text;
+    // A bare "第 N 页" in a lecture often returns to the slide after a book
+    // citation. Do not turn it into a textbook link based on a distant noun.
+    if (slideContext && tag==='第' && !/(?:教材|课本|原书)(?:中|的|中的)?\s*$/u.test(clause)) continue;
     const named = [...clause.matchAll(source)].at(-1)?.[0];
     const printed = /^(印刷|纸质|书页)/.test(tag);
     const direct = /^(教材|课本|原书)/.test(tag);
     const pdf = /^PDF/i.test(tag);
+    // In exam analysis, unqualified PDF/printed numbers and "原书" most
+    // often refer to the workbook. A section may cite BOTH books. Require
+    // an explicit textbook in this clause, even with textbook refs nearby.
+    if(examContext && !/^(教材|课本)/.test(tag)){
+      const local=clause.split(/[，,]/u).at(-1);
+      const owner=[...local.matchAll(source)].at(-1)?.[0];
+      if(!/^(教材|课本)$/.test(owner || '')) continue;
+    }
     const scoped = named ? isBook(named) : (printed || (hasBookRef && tag!=='第'));
     if(!direct && !scoped) continue;
     if(direct && !unit && !tag.includes('页')) continue;
@@ -34,9 +53,17 @@ function coachTextbookPageMatches(text, before='', hasBookRef=false){
 
 function coachLessonText(section){
   const book = section.refs?.filter(ref=>ref.source==='book' || ref.source==='book_original') || [];
-  const ranges = book.flatMap(ref=>Array.from(String(ref.label || '').matchAll(/p\.\s*(\d+)(?:\s*[-–—]\s*(\d+))?/gi),
-    ([,start,end])=>start+':'+(end || start)));
-  return `<div class="coach-text"${book.length?` data-coach-book="${esc(ranges.join(','))}"`:''}>${coachMarkdown(section.body)}</div>`;
+  const ranges = book.flatMap(ref=>{
+    if (ref.source==='book_original' && Number.isInteger(ref.start) && Number.isInteger(ref.end))
+      return [ref.start+':'+ref.end];
+    // Plain book.start/end are chunk indices, never PDF page numbers.
+    return Array.from(String(ref.label || '').matchAll(/p\.\s*(\d+)(?:\s*[-–—]\s*(\d+))?/gi),
+      ([,start,end])=>start+':'+(end || start));
+  });
+  const slideContext=section.section_kind==='memory' ? ' data-slide-context data-summary-refs' :
+    section.slide ? ' data-slide-context' : '';
+  const examContext=section.section_kind==='exam' ? ' data-exam-context' : '';
+  return `<div class="coach-text"${slideContext}${examContext}${book.length?` data-coach-book="${esc(ranges.join(','))}"`:''}>${coachMarkdown(section.body)}</div>`;
 }
 
 function coachTextbookPageConvention(sections){
@@ -56,7 +83,8 @@ function coachLinkTextbookPages(host,chapter,convention=''){
       const preceding = document.createRange();
       preceding.setStart(block,0);
       preceding.setEnd(node,0);
-      const citations = coachTextbookPageMatches(node.data,preceding.toString(),content.hasAttribute('data-coach-book'));
+      const citations = coachTextbookPageMatches(node.data,preceding.toString(),content.hasAttribute('data-coach-book'),
+        content.hasAttribute('data-slide-context'),content.hasAttribute('data-exam-context'));
       if(!citations.length) continue;
       const children = [];
       let offset=0;
@@ -77,14 +105,45 @@ function coachLinkTextbookPages(host,chapter,convention=''){
 }
 
 function coachTextbookPageChoice(candidates,ranges){
-  if(candidates.length===2 && candidates[0].pages.every((row,i)=>row.page===candidates[1].pages[i]?.page)) return candidates[0];
-  const overlap = candidates.filter(({pages})=>pages.some(({page})=>
-    ranges.split(',').some(range=>{
-      const [lo,hi]=range.split(':').map(Number);
-      return page>=lo && page<=hi;
-    })
-  ));
+  if(candidates.length===1) return candidates[0]; // checked against refs below
+  if(candidates.length===2 && candidates[0].pages.length===candidates[1].pages.length &&
+      candidates[0].pages.every((row,i)=>row.page===candidates[1].pages[i]?.page)) return candidates[0];
+  const overlap = candidates.filter(candidate=>!coachBookConflict(candidate,ranges));
   return overlap.length===1 ? overlap[0] : null;
+}
+
+function coachBookConflict(candidate,ranges,summary=false){
+  const spans=coachReferencedPageRanges(ranges);
+  const headers=candidate.evidence==='page_headers';
+  if(!spans.length) return headers?'unconfirmed':'';
+  if(!candidate.pages.every(({page})=>spans.some(([lo,hi])=>lo<=page && page<=hi))) return 'conflict';
+  // Memory sections cite the entire summary. Its other entries may be the
+  // only reason a page occurs in the refs (e.g. neighbouring textbook topics).
+  if(headers && summary && spans.reduce((total,[lo,hi])=>total+hi-lo+1,0)>candidate.pages.length)
+    return 'summary';
+  // A broad section citation alone does not verify a running header. Check
+  // the individual source chunks, before adjacent ranges were merged for UI.
+  if(headers && !candidate.pages.every(({page})=>ranges.split(',').some(range=>{
+    if(!/^\d{1,5}:\d{1,5}$/.test(range)) return false;
+    const [lo,hi]=range.split(':').map(Number);
+    return lo>0 && hi-lo<=1 && lo<=page && page<=hi;
+  }))) return 'unconfirmed';
+  return '';
+}
+
+// Return only PDF page ranges explicitly recorded in this section's refs.
+// A scanned textbook can lack PDF page labels. Never guess a fixed offset.
+function coachReferencedPageRanges(ranges){
+  const spans = String(ranges || '').split(',').filter(r=>/^\d{1,5}:\d{1,5}$/.test(r))
+    .map(r=>r.split(':').map(Number)).filter(([a,b])=>a>0 && b>=a && b-a<50)
+    .sort(([a],[b])=>a-b);
+  const merged=[];
+  for(const [a,b] of spans){
+    const last=merged.at(-1);
+    if(last && a<=last[1]+1 && b-last[0]<50) last[1]=Math.max(last[1],b);
+    else merged.push([a,b]);
+  }
+  return merged;
 }
 
 async function coachTextbookPopup(button,docId,citation,ranges){
@@ -108,18 +167,41 @@ async function coachTextbookPopup(button,docId,citation,ranges){
   dialog.showModal();
   try{
     const subject=SUBJ.cur;
-    const resolve=async numbering=>{
-      const query=new URLSearchParams({subject,doc_id:docId,start:citation.start,end:citation.end,numbering});
+    const resolve=async (numbering,start=citation.start,end=citation.end)=>{
+      const query=new URLSearchParams({subject,doc_id:docId,start,end,numbering});
       return {...await api('/api/study-coach/textbook-pages?'+query),numbering};
     };
-    const candidates=citation.numbering==='auto'
-      ? (await Promise.allSettled(['printed','pdf'].map(resolve))).flatMap(row=>row.status==='fulfilled'?[row.value]:[])
-      : [await resolve(citation.numbering)];
+    const spans=coachReferencedPageRanges(ranges);
+    const sourceOptions=()=>spans.map(([start,end])=>({start,end,numbering:'ref'}));
+    const target=citation.start===citation.end ? citation.start : citation.start+'–'+citation.end;
+    let candidates, note='';
+    try {
+      candidates=citation.numbering==='auto'
+        ? (await Promise.allSettled(['printed','pdf'].map(v=>resolve(v)))).flatMap(row=>row.status==='fulfilled'?[row.value]:[])
+        : [await resolve(citation.numbering)];
+    } catch(error){
+      if(!dialog.open) return;
+      if(citation.numbering!=='printed' || !spans.length ||
+         !/没有印刷页码标签|无法在教材中唯一定位印刷页/.test(error.message)) throw error;
+      note='印刷页 '+target+' 无法精确定位。以下为本段引用的 PDF 页，请核对页眉。';
+      candidates=sourceOptions();
+    }
     if(!dialog.open) return;
     if(!candidates.length) throw new Error('没有可定位的教材页。');
-    const selected=citation.numbering==='auto' ? coachTextbookPageChoice(candidates,ranges) : candidates[0];
-    const openPages=({title,pages,numbering})=>{
-      get('[data-book-title]').textContent=title;
+    let selected=note ? null : citation.numbering==='auto'
+      ? coachTextbookPageChoice(candidates,ranges) : candidates[0];
+    const warning=selected && coachBookConflict(selected,ranges,!!button.closest('[data-summary-refs]'));
+    if(warning){
+      const labels=selected.pages.map(p=>p.page).join('、');
+      const named=selected.numbering==='printed'?'印刷页 '+target+' 对应 PDF 第 '+labels+' 页':'正文标注 PDF 第 '+target+' 页';
+      if(warning==='conflict') note=named+'，与本段引用范围不一致。请选择原页核对。';
+      else if(warning==='summary') note=named+'。这份清单只有整体引用，请核对该条结论的原页。';
+      else note=named+'，本段缺少能印证该页眉的精确引用，请核对原页。';
+      candidates=[selected,...sourceOptions()];
+      selected=null;
+    }
+    const openPages=({title,pages,numbering,evidence})=>{
+      get('[data-book-title]').textContent=note || title+(evidence==='page_headers'?' · 已对照入库页眉记录与引用范围':'');
       get('.coach-book-toolbar').hidden=false;
       const isPrinted=numbering==='printed';
       let current=0;
@@ -148,15 +230,31 @@ async function coachTextbookPopup(button,docId,citation,ranges){
       paint(0);
     };
     if(selected) return openPages(selected);
-    body.innerHTML='<p>这条引用没有标明页码口径，请选择要对照的页。</p>';
+    body.replaceChildren(document.createElement('p'));
+    body.firstChild.textContent=note || '这条引用没有标明页码口径，请选择要对照的页。';
     const options=document.createElement('div');
     options.className='coach-book-choices row';
     for(const candidate of candidates){
       const choose=document.createElement('button');
       choose.type='button';
       choose.className='ghost';
-      choose.textContent=candidate.numbering==='printed'?'按教材印刷页':'按 PDF 物理页';
-      choose.onclick=()=>openPages(candidate);
+      if(candidate.numbering==='ref'){
+        const {start,end}=candidate;
+        choose.textContent='本段引用 · PDF 第 '+start+(end>start?'–'+end:'')+' 页';
+        choose.onclick=async()=>{
+          options.querySelectorAll('button').forEach(b=>b.disabled=true);
+          try{
+            const original=await resolve('pdf',start,end);
+            if(dialog.open)openPages(original);
+          }catch(error){
+            if(dialog.open)body.firstChild.textContent=error.message;
+            options.querySelectorAll('button').forEach(b=>b.disabled=false);
+          }
+        };
+      }else{
+        choose.textContent=candidate.numbering==='printed'?'按正文印刷页 '+target:'按正文 PDF 物理页 '+target;
+        choose.onclick=()=>openPages(candidate);
+      }
       options.append(choose);
     }
     body.append(options);

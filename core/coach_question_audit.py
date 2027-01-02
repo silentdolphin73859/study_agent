@@ -11,6 +11,8 @@ _LEADING = re.compile(r"^\s*(?:例\s*\d+(?:\s*[-－–]\s*\d+)?\s*|"
                       r"(?:第\s*)?\d{1,3}\s*(?:[.．、):：](?!\d)|题(?:[：:]|\s)?)\s*)")
 _EXAMPLE = re.compile(r"^\s*例\s*(\d+\s*[-－–]\s*\d+)\s*")
 _NUMBERED = re.compile(r"^\s*(\d{1,3})\s*[.．、](?!\d)\s*")
+_SHEET_ITEM = re.compile(r"^\s*(\d{1,3})(?:[.．、](?!\d)\s*|\s+)(\S.*)$")
+_SHEET_FOOTER = re.compile(r"^\s*[\w·]{1,36}\s*[/／|｜]\s*[\w·]{1,36}\s{2,}\d{1,4}\s*$")
 _SOLUTION = re.compile(r"^\s*(?:解|解答|解析)\s*[:：]")
 _FINAL = re.compile(r"^\s*答\s*[:：]")
 _TYPE = {label: ("choice" if kind in ("single", "multiple") else kind)
@@ -53,6 +55,102 @@ def locate(pages, item):
         if hits:
             break
     return None
+
+
+def _sheet_items(body, group):
+    """Find printed labels without punctuation only in an explicit exercise range.
+
+    A number in an option, footer or numerical calculation isn't enough. Require
+    a unique, ordered run bounded by both printed endpoints. Retain only observed
+    items, with offsets in the same normalized page coordinates as locate().
+    """
+    found, offset = [], 0
+    lines = body.rstrip().splitlines()
+    if lines and _SHEET_FOOTER.fullmatch(lines[-1]):
+        lines.pop()
+    for i, line in enumerate(lines):
+        if i > group.line and (marker := _SHEET_ITEM.match(line)):
+            number = int(marker[1])
+            if group.first <= number <= group.last:
+                if found and number <= int(found[-1][0]):
+                    return []
+                found.append((marker[1], marker[2], offset + len(normalize(line[:marker.start(2)])), i))
+        offset += len(normalize(line))
+    if not found or int(found[0][0]) != group.first or int(found[-1][0]) != group.last:
+        return []
+    ends = [row[3] for row in found[1:]] + [len(lines)]
+    return [(number, "\n".join([start, *lines[i + 1:end]]).strip(), pos)
+            for (number, start, pos, i), end in zip(found, ends)]
+
+
+def _printed_text(text):
+    # Preserve case, superscripts and original mathematical symbols.
+    return re.sub(r"\s+", "", unicodedata.normalize("NFC", text))
+
+
+def legacy_numbered_anchor(index, entries, row):
+    """Bridge an old p.N reference after the caller has matched file and hash.
+
+    Compare the whole printed body, including all options. Normalize typography
+    only for comparison; never change source offsets, bank text or references.
+    """
+    refs = row.get("refs")
+    if (row.get("coach_refs") or not isinstance(refs, list) or len(refs) != 1
+            or not isinstance(refs[0], dict) or not re.fullmatch(r"\d{1,3}", str(row.get("number")))):
+        return None
+    match = re.fullmatch(r"p\.(\d{1,5})", str(refs[0].get("ref")))
+    page = int(match[1]) if match else None
+    group = (getattr(index, "numbered_pages", None) or {}).get(page)
+    if not group or group.role != "questions" or page in index.unreadable:
+        return None
+    stem, options = row.get("stem"), row.get("options", [])
+    if (not isinstance(stem, str) or not stem.strip() or not isinstance(options, list)
+            or not all(isinstance(option, str) for option in options)):
+        return None
+
+    expected = _printed_text(stem + "".join(options)).replace("⋯", "…")
+    for number, body, pos in _sheet_items(index.text[page], group):
+        if ((page, pos) in entries and int(number) == int(row["number"])
+                and _printed_text(body).replace("⋯", "…") == expected):
+            return page, pos
+    return None
+
+
+def exact_group_answer(index, page, number, answer, quote, chapter):
+    """Verify a space-separated label only on a unique pair of numbered sheets."""
+    groups = index.numbered_pages
+    group = groups.get(page)
+    heading = index.headings.get(page)
+    if (not group or group.role != "answers" or not heading or heading[0] != chapter
+            or not heading[1] or not re.fullmatch(r"\d{1,3}", number)
+            or not group.first <= int(number) <= group.last):
+        return False
+    # A lone range, a repeated set, or a missing label is not sufficient.
+    pair = [(p, g) for p, g in groups.items() if index.headings.get(p) == heading
+            and (g.first, g.last) == (group.first, group.last)]
+    if len(pair) != 2 or pair[0][1].role != "questions" or pair[1][0] != page:
+        return False
+    for p, item in pair:
+        if p in index.unreadable:
+            return False
+        rows = _sheet_items(index.text[p], item)
+        if len(rows) != item.last - item.first + 1:
+            return False
+    if int(number) == group.last and page != max(index.text):
+        # The final answer may run past a page break. Do not assume a boundary.
+        following = groups.get(page + 1)
+        if (not following or following.role != "answers" or following.first != group.last + 1
+                or index.headings.get(page + 1) != heading or page + 1 in index.unreadable):
+            return False
+        rest = index.text[page + 1].splitlines()[following.line + 1:]
+        marker = _SHEET_ITEM.match(next((line for line in rest if line.strip()), ""))
+        if not marker or int(marker[1]) != following.first:
+            return False
+    printed, full, _ = rows[int(number) - group.first]
+    marker = re.match(r"^(\d{1,3})\s+", quote)
+    if not marker or marker[1] != printed:
+        return False
+    return _printed_text(quote[marker.end():]) == _printed_text(full) == _printed_text(answer)
 
 
 def inventory(index, candidates, chapter, gaps=None):
@@ -117,6 +215,15 @@ def inventory(index, candidates, chapter, gaps=None):
     for page, roles in candidates.items():
         if "questions" not in roles:
             continue
+        group = (getattr(index, "numbered_pages", None) or {}).get(page)
+        if group and group.role == "questions":
+            previous = group.first - 1
+            for number, stem, offset in _sheet_items(index.text[page], group):
+                if gaps is not None and int(number) > previous + 1:
+                    gaps.append({"page": page, "section": group.section,
+                                 "expected": previous + 1, "observed": int(number)})
+                add(page, number, stem, section=group.section, anchor=(page, offset))
+                previous = int(number)
         for line in index.text[page].splitlines():
             if match := _EXAMPLE.match(line):
                 add(page, match[1], line, "calculation", "例题")

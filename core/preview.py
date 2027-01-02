@@ -61,7 +61,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import config, prompt_settings, relay
+from . import config, prompt_settings, relay, textbook
 from . import db as db_mod
 from . import kp_build
 from .pipeline_runtime import context as runtime_context
@@ -228,7 +228,7 @@ def load_preview_prompts(path: str | os.PathLike | None = None) -> dict:
 def _norm_chapter_arg(chapter) -> dict:
     """把 `chapter` 归一成 `{"no": int|0, "name": str}`。
 
-    认这几种写法：`2`（章号）/ `"2"` / `"第2章"` / `"第2章 药代动力学"` / `"药代动力学"`（章名）。
+    认这几种写法：`2`（章号）/ `"2"` / `"第2章"` / `"第二章 药代动力学"` / `"药代动力学"`（章名）。
     """
     if isinstance(chapter, bool):
         chapter = int(chapter)
@@ -238,6 +238,9 @@ def _norm_chapter_arg(chapter) -> dict:
     m = _CH_REF_RE.match(s)
     if m:
         return {"no": int(m.group(1)), "name": m.group(2).strip()}
+    m = textbook._CHAPTER_LINE.fullmatch(s)
+    if m and textbook._int_to_cn(no := textbook._cn_to_int(m[1])) == m[1]:
+        return {"no": no, "name": m[2].strip()}
     if s.isdigit():
         return {"no": int(s), "name": ""}
     return {"no": 0, "name": s}
@@ -261,8 +264,9 @@ def _list_chapters_uncached(doc_id: int, *, db_path: str | os.PathLike | None = 
     else:
         conn = _conn
     try:
-        rows = conn.execute("SELECT id, ord, source_ref, heading_path FROM chunks "
-                            "WHERE doc_id=? ORDER BY ord, id", (int(doc_id),)).fetchall()
+        cursor = conn.execute("SELECT id, ord, source_ref, heading_path FROM chunks "
+                              "WHERE doc_id=? ORDER BY ord, id", (int(doc_id),))
+        rows = list(textbook.indexed_rows(conn, int(doc_id), cursor))
     finally:
         if own:
             conn.close()
@@ -473,8 +477,9 @@ def agg_block_ids(doc_id: int, chapter_no: int, *,
         conn = _conn
     try:
         out = []
-        for cid, hp in conn.execute("SELECT id, heading_path FROM chunks "
-                                    "WHERE doc_id=? ORDER BY ord, id", (int(doc_id),)):
+        cursor = conn.execute("SELECT id, heading_path FROM chunks "
+                              "WHERE doc_id=? ORDER BY ord, id", (int(doc_id),))
+        for cid, hp in textbook.indexed_rows(conn, int(doc_id), cursor):
             m = _CH_RE.search(str(hp or ""))
             if m and int(m.group(1)) == int(chapter_no):
                 out.append(int(cid))
@@ -1046,6 +1051,25 @@ def _preview_meta(doc_id: int, info: dict, prompt: dict, est: dict, calls: list,
 
 
 # ---------------------------------------------------------------- dry-run / 产物状态
+_EMPTY_PREVIEW_ERROR = "模型没有返回可阅读的小节，请重新预习。"
+
+
+def _preview_result(data: dict) -> tuple[str, str]:
+    """旧版可能把空小节记成 done。只校验按小节格式，保留 v1 阅读兼容。"""
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    status, error = str(meta.get("status") or ""), str(meta.get("error") or "")[:400]
+    if status == "failed" or not data:
+        return "failed", error or "预习结果无法读取，请重新预习。"
+    if meta.get("preview_version") == PREVIEW_VERSION or "subsections" in data:
+        subs = data.get("subsections")
+        if not isinstance(subs, list) or not any(
+                isinstance(x, dict) and x.get("title")
+                and any(x.get(k) for k in ("core", "why", "self_check", "pitfalls"))
+                for x in subs):
+            return "failed", _EMPTY_PREVIEW_ERROR
+    return status, error
+
+
 def estimate_preview(doc_id: int, chapter, *, prompt_path=None, out_path=None,
                      db_path=None) -> dict:
     """dry-run：只读库 → **调用次数与成本上界**（不调模型、不写文件）。
@@ -1098,7 +1122,7 @@ def estimate_preview(doc_id: int, chapter, *, prompt_path=None, out_path=None,
     using_relay = bool(relay.active("preview"))
     fresh = bool(same and str((pmeta.get("inputs") or {}).get("material_sha256") or "")
                  == cur_sha and str(pmeta.get("prompt_sha256") or "") == prompt["sha256"]
-                 and str(pmeta.get("status") or "") == "done")
+                 and _preview_result(prev)[0] == "done")
     return {
         "doc_id": int(doc_id), "ok": True, "preview_version": PREVIEW_VERSION,
         "preview_schema": PREVIEW_SCHEMA,
@@ -1170,7 +1194,8 @@ def prev_info_preview(doc_id: int, chapter=None, out_path=None) -> dict:
                 "n_subsections": sum(int(v.get("n_subsections") or 0)
                                      for v in arts.values()),
                 "n_sections": 0, "generated_at": "", "cost_cny_all_calls": total,
-                "status": "done" if arts else "", "model": model_name(),
+                "status": ("failed" if any(v.get("status") == "failed" for v in arts.values())
+                           else "done" if arts else ""), "model": model_name(),
                 "reasoning_effort": effort(), "elapsed_s": 0.0}
     want = _norm_chapter_arg(chapter)
     no = int(want.get("no") or 0)
@@ -1190,6 +1215,7 @@ def prev_info_preview(doc_id: int, chapter=None, out_path=None) -> dict:
     n_points = len([x for x in ((summ.get("key_points") or [])
                                 if isinstance(summ.get("key_points"), list) else [])
                     if isinstance(x, dict)])
+    status, error = _preview_result(prev) if prev else ("", "")
     return {
         "exists": bool(prev), "path": str(out),
         "preview_version": str(meta.get("preview_version") or ""),
@@ -1205,8 +1231,7 @@ def prev_info_preview(doc_id: int, chapter=None, out_path=None) -> dict:
         "generated_at": str(meta.get("generated_at") or ""),
         "cost_cny": float(meta.get("cost_cny") or 0.0),
         "cost_cny_all_calls": float(meta.get("cost_cny_all_calls") or 0.0),
-        "status": str(meta.get("status") or ""),
-        "error": str(meta.get("error") or "")[:400],
+        "status": status, "error": error,
         "model": str(meta.get("model") or ""),
         "reasoning_effort": str((meta.get("params") or {}).get("reasoning_effort") or ""),
         "elapsed_s": float(meta.get("elapsed_s") or 0.0),
@@ -1785,14 +1810,14 @@ def build_chapter_preview(doc_id: int, chapter, *, prompt_path=None, out_path=No
     out = Path(est["out_path"])
 
     if est.get("skip_would_happen") and not force:
-        log("预习总结：第 %s 章产物已是最新（材料 sha256 未变）→ 跳过，0 次调用 0 花费"
+        log("预习总结：%s 产物已是最新（材料 sha256 未变）→ 跳过，0 次调用 0 花费"
             % est["chapter"])
         log("产物：%s" % out)
         return {"ok": True, "status": "skipped", "out_path": str(out),
                 "meta": (kp_build._load_prev(out).get("meta") or {}),
                 "estimate": est, "sections_build": sec_build}
 
-    _stage(0, "读取第 %s 章" % est["chapter"], on_progress)
+    _stage(0, "读取%s" % est["chapter"], on_progress)
     prompt = load_preview_prompts(prompt_path)
     from .share_content import source_for_db
     root_source = source_for_db(doc_id, db_path)
@@ -1806,7 +1831,8 @@ def build_chapter_preview(doc_id: int, chapter, *, prompt_path=None, out_path=No
                        ("generated" if sec_build.get("created") else "artifact"))
 
     calls: list = []
-    prev_meta = kp_build._load_prev(out).get("meta") or {}
+    previous = kp_build._load_prev(out)
+    prev_meta = previous.get("meta") or {}
     if not force and int(prev_meta.get("chapter_no") or 0) == int(info.get("no") or 0):
         for _c in (prev_meta.get("calls") or []):
             if isinstance(_c, dict):
@@ -1856,8 +1882,8 @@ def build_chapter_preview(doc_id: int, chapter, *, prompt_path=None, out_path=No
                 .replace("{chapter_material}", material))
         res = _preview_call(calls, "preview.chapter", prompt["sys"], user,
                             max_tokens=est["max_tokens"], retry=2, log=log,
-                            note="第 %s 章预习（p.%s）" % (est["chapter"],
-                                                          est.get("page_label") or ""),
+                            note="%s 预习（p.%s）" % (est["chapter"],
+                                                     est.get("page_label") or ""),
                             run_no=run_no, thinking=est["thinking"],
                             reasoning_effort=est["reasoning_effort"],
                             model=est["model"], run_context=run_ctx)
@@ -1880,12 +1906,14 @@ def build_chapter_preview(doc_id: int, chapter, *, prompt_path=None, out_path=No
         log("  └ 关键名词 %d 个 · 章级 overview %d 字"
             % (len(terms), len(str(raw.get("overview") or ""))))
         if not subs:
-            warnings.append("模型没有给出可用小节（也没有旧 key_points 可兜底）——"
-                            "产物会带 status=done 但 subsections 为空，可 force 重跑")
+            status, err = "failed", _EMPTY_PREVIEW_ERROR
     except Exception as e:  # noqa: BLE001
         status, err = "failed", "%s: %s" % (type(e).__name__, e)
         log("★预习总结中止：%s" % err)
 
+    keep_previous = status == "failed" and _preview_result(previous)[0] == "done"
+    if keep_previous:
+        err += " 已保留上一次成功生成的预习。"
     summary = _build_summary_v2(raw, material)
     meta = _v2_meta(doc_id, info, est, prompt, calls, started=started, status=status,
                     err=err, inv=inv, render_stats=stats, sec=sec, subs=subs,
@@ -1907,12 +1935,17 @@ def build_chapter_preview(doc_id: int, chapter, *, prompt_path=None, out_path=No
         "sources": _sources(inv),
     }
     _stage(3, "写入产物", on_progress)
-    kp_build._save(artifact, out)
-    log("完成：状态 %s · 小节 %d 个 · 名词 %d 个 · %d 次调用 · 本次 CNY%.6f"
-        % (status, len(subs), len(terms), meta["usage_this_run"]["calls"],
-           meta["cost_cny"]))
+    if not keep_previous:
+        kp_build._save(artifact, out)
+    billing = ("费用按中转站实际用量结算" if meta["uses_relay"] else
+               "费用未知，请查看服务商账单" if meta["cost_unknown"] else
+               "本次 CNY%.6f" % meta["cost_cny"])
+    log("完成：状态 %s · 小节 %d 个 · %d 次调用 · %s"
+        % (status, len(subs), meta["usage_this_run"]["calls"], billing))
+    if err:
+        log(err)
     log("产物（按章）：%s" % out)
-    return {"ok": True, "status": status, "error": err, "out_path": str(out),
+    return {"ok": status == "done", "status": status, "error": err, "out_path": str(out),
             "meta": meta, "estimate": est, "sections_build": sec_build,
             "artifact": {"chapter": artifact["chapter"], "summary": summary,
                          "n_subsections": len(subs), "n_terms": len(terms)}}
@@ -1940,10 +1973,10 @@ def preview_status(doc_id: int) -> dict:
         data = kp_build._load_prev(p)
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
         subs = data.get("subsections") if isinstance(data.get("subsections"), list) else []
+        status, error = _preview_result(data)
         out[no] = {
             "exists": True, "path": str(p),
-            "status": str(meta.get("status") or ""),
-            "error": str(meta.get("error") or "")[:400],
+            "status": status, "error": error,
             "generated_at": str(meta.get("generated_at") or ""),
             "created_at": meta.get("created_at"),
             "cost_cny": float(meta.get("cost_cny") or 0.0),
@@ -1961,9 +1994,10 @@ def preview_status(doc_id: int) -> dict:
         data = kp_build._load_prev(legacy)
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
         no = int(meta.get("chapter_no") or 0)
+        status, error = _preview_result(data)
         out["_old_single"] = {
             "exists": True, "path": str(legacy), "chapter_no": no,
-            "status": str(meta.get("status") or ""),
+            "status": status, "error": error,
             "preview_version": str(meta.get("preview_version") or ""),
             "is_current_version": (str(meta.get("preview_version") or "")
                                    == PREVIEW_VERSION),

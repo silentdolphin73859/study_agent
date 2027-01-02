@@ -66,10 +66,10 @@ def _init(conn):
 
 def validate(tag):
     value = unicodedata.normalize("NFKC", tag).strip() if isinstance(tag, str) else ""
-    if (not re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9]{4,10}", value)
+    if (not re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9Α-ΡΣ-Ωα-ω]{4,10}", value)
             or not re.search(r"[\u3400-\u9fff]", value) or value in _GENERIC
             or re.match(r"^(本题|此题|考察|考查|请|试答|题目|第[零〇一二三四五六七八九十\d]+题)", value)):
-        raise ValueError("请输入 4–10 个字符的考法短语，包含中文且不带题号或标点")
+        raise ValueError("限 4–10 字且含中文，允许 α、β 等希腊字母和数字。请去掉标点、题号和泛称")
     return value
 
 
@@ -109,8 +109,34 @@ def has_source_answer(item):
                 or item.get("answer_visuals") or item.get("coach_answer_figures"))
 
 
+def _check_choice_answer(item, answer, *, legacy=False):
+    mode = question_bank._practice_kind(item)
+    if mode not in ("single","multiple","choice"):
+        return
+    if legacy and mode=="choice":
+        return
+    raw=unicodedata.normalize("NFKC",str(answer or "")).strip().upper().replace("*","")
+    match=re.match(r"^(?:(?:AI\s*)?(?:参考)?答案\s*[:为]?\s*|选择?\s*)?([A-H](?:[ 、,，]*[A-H])*)(?![A-Z])",raw)
+    if not match:
+        if legacy:
+            return
+        raise ValueError("选择题首行请列出所有正确选项，如“答案：D”或“答案：ACD”，另起一行给依据。")
+    keys=re.findall("[A-H]",match[1])
+    count=len(item.get("options") or item.get("option_pieces") or [])
+    if len(set(keys))!=len(keys) or count and any(ord(k)-64>count for k in keys):
+        raise ValueError("拟答中有重复或不存在的选项，请核对原题。")
+    if mode=="multiple" and len(keys)<2:
+        raise ValueError("原题为多项选择题，不能只答一个选项。请逐项核查，证据不足则说明不能可靠拟答。")
+    if mode=="single" and len(keys)!=1:
+        raise ValueError("原题为单项选择题，请核对唯一答案。")
+
+
 def visible_reference(row, item):
     if row and not has_source_answer(item) and row["input_hash"] == _signature(item):
+        try:
+            _check_choice_answer(item,row["answer"],legacy=True)
+        except ValueError:
+            return None
         return {key: row[key] for key in ("answer", "model", "prompt_version", "confidence", "updated_at")}
     return None
 
@@ -122,11 +148,18 @@ def import_reference(conn, ident, item, incoming):
     confidence = _confidence(incoming.get("confidence"))
     if not isinstance(answer, str) or not answer.strip() or len(answer) > 700 or confidence is None:
         return False
+    try:
+        _check_choice_answer(item,answer,legacy=True)
+    except ValueError:
+        return False
+    old = reference_answers(conn,[ident]).get(ident)
+    if old and old["input_hash"] == _signature(item) and visible_reference(old,item) is not None:
+        return False
     _init(conn)
     return conn.execute("INSERT INTO question_exam_reference_answer VALUES(?,?,?,?,?,?,?) "
                         "ON CONFLICT(question_id) DO UPDATE SET answer=excluded.answer,input_hash=excluded.input_hash,"
                         "model=excluded.model,prompt_version=excluded.prompt_version,confidence=excluded.confidence,"
-                        "updated_at=excluded.updated_at WHERE question_exam_reference_answer.input_hash<>excluded.input_hash",
+                        "updated_at=excluded.updated_at",
                         (ident, answer.strip(), _signature(item), str(incoming.get("model") or "")[:96],
                          str(incoming.get("prompt_version") or ANSWER_VERSION)[:80], confidence, time.time())).rowcount > 0
 
@@ -256,6 +289,8 @@ def _confidence(value):
 
 
 def _invalid(item):
+    if item.get("source_alerts") and not has_source_answer(item):
+        return "原题的选项或符号有识别疑点，先核对原页，不凭有疑点的文字拟答"
     if item.get("fidelity"):
         flags = set(item.get("fidelity_flags") or ())
         if item.get("fidelity_status") == "insufficient" or "insufficient_stem" in flags:
@@ -296,6 +331,13 @@ def _material(item):
                 "options": (item.get("options") or [])[:20], "answer": str(item.get("answer") or "")[:2600],
                 "ai_reference_answer": str(item.get("_ai_answer") or "")[:1000],
                 "analysis": str(item.get("analysis") or "")[:1600]}
+    mode = question_bank._practice_kind(item)
+    if mode in ("single","multiple","choice"):
+        material.update(choice_mode=mode if mode!="choice" else "unknown",
+                        printed_section=(item.get("printed_section") or
+                           (item.get("coach_workbook") or {}).get("heading") or ""),
+                        number=item.get("number"),source_pages=[
+                            [ref.get("start"),ref.get("end")] for ref in (item.get("coach_refs") or [])[:2]])
     tables = []
     for part in _prompt_pieces(item):
         if part.get("type") != "table_crop" or not part.get("grid_candidate"):

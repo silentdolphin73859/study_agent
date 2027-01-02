@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 import re
 from threading import RLock
 
+from . import lecture_map
+
 RUBRIC = """用删减法验收精讲。读完开头，读者应能说出知识点之间的关键联系。若只看幻灯片就能直接读出这一段，删掉复述，改讲缺少的那一步。重点解释因果、条件变化、对比或跨页承接，按实际需要选择，不强凑栏目。去掉简单设问、例行自测、口诀和重复结论。封面、目录和过渡页只需一句话交代接下来要理解的主线。关键依据和限制紧跟主线，非必要扩展才放在「## 补充」之后。
 先在 coach_sources 查看教材目录和切块范围。对本组主题用 coach_find(source="book") 跨章检索同一本教材，按命中位置用 coach_read 核对。主章只决定归档位置。凡引用教材，用 refs 标注真实出处；找不到对应章节、遇到缺页或公式不清时，用 book_original 按 PDF 物理页读图，必要时先看目录。教材无相关内容时直接省略教材补充，不要逐页声明未覆盖。只有资料缺口影响结论时才简短指出不确定之处，禁止虚构引用。"""
 
@@ -28,13 +30,19 @@ def book_index(conn, chapter, primary):
 
 def groups(task):
     """Respect section breaks where available, keep every group small."""
+    if prepared := getattr(task, "deck_ranges", None):
+        for key in task.deck_maps:
+            task._file_pages(key, 1, 1)  # still require the original version
+        return prepared
     result = []
+    task.deck_maps, task.deck_hashes, task.deck_signals = {}, {}, {}
     for key,src in task.sources.items():
         if src["category"] != "课件":
             continue
         total = task._file_pages(key,1,1)
         if total < 1:
             raise ValueError("课件没有可读页。")
+        lecture_map.init_deck(task, key, total)
         start = 1
         while start <= total:
             end = min(total,start+7)
@@ -47,6 +55,7 @@ def groups(task):
                         break
             result.append((key,start,end))
             start = end+1
+    task.deck_ranges = result
     return result
 
 def split(plan):
@@ -58,9 +67,20 @@ def split(plan):
     sources = [(k,src.get("file"),src.get("version"),src.get("conversion"))
                for k,src in master.sources.items()]
     signature = [2,master.chapter,master.book_stamp,sources,master.prompt(native=True)]
-    digest = hashlib.sha256(json.dumps(signature,default=str).encode()).hexdigest()
-    cache = Path(master.db_path).parent / ".lecture-progress" / digest
-    for key,first,last in groups(master):
+    old = hashlib.sha256(json.dumps(signature,default=str).encode()).hexdigest()
+    # "split" vs. "reused" and "converted" vs. "reused" describe this
+    # invocation, not a change in the underlying source or page mapping.
+    signature[3] = [(k,f,v,{a:b for a,b in (meta or {}).items() if a!="status"})
+                    for k,f,v,meta in sources]
+    stable = hashlib.sha256(json.dumps(signature,default=str).encode()).hexdigest()
+    directory = Path(master.db_path).parent / ".lecture-progress"
+    ranges = groups(master)
+    # No new task ID or rephrased plan can invalidate a sound checkpoint.
+    # A file replacement with the same size and modified time must invalidate it.
+    digest = hashlib.sha256(json.dumps([stable, lecture_map.VERSION, master.deck_hashes],
+                                       sort_keys=True).encode()).hexdigest()
+    cache = directory / digest
+    for key,first,last in ranges:
         part = copy(master)
         part.lock = RLock()
         part.pages = {k:dict(v) for k,v in master.pages.items()}
@@ -72,9 +92,20 @@ def split(plan):
         label = f"{master.sources[key]['name']} 第 {first}–{last} 页"
         instruction = (f"\n【仅分组撰写】只交 {key} 的第 {first}–{last} 页（{label}），逐页读图。"
                        "分组边界处查看同一课件的相邻页以衔接思路，不得提交范围外页面。本阶段不写记忆清单，整组提交后调用 coach_finish。")
-        entry = {**plan,"task":part,"label":label,"prompt":plan["prompt"]+instruction,
-                 "checkpoint":cache / f"{key}-{first}-{last}.json"}
-        restore(entry)
+        hint = lecture_map.writer_hint(master, key, first, last)
+        stamp = hashlib.sha256(hint.encode()).hexdigest()[:20]
+        entry = {**plan,"task":part,"label":label,"prompt":plan["prompt"]+instruction+hint,
+                 "checkpoint":cache / f"{key}-{first}-{last}-{stamp}.json"}
+        # A v1.1.3 checkpoint is eligible only for the same span and an unchanged
+        # source/prompt signature, without new classroom evidence for the span.
+        prior = directory / old / f"{key}-{first}-{last}.json"
+        if not entry["checkpoint"].exists() and prior.is_file() and not any(
+                first<=p<=last for p in master.deck_signals[key]):
+            restore(entry, prior)
+            if entry.get("reviewed"):
+                entry["legacy_checkpoint"] = prior
+        else:
+            restore(entry)
         master.parts.append(entry)
     return master.parts
 
@@ -99,10 +130,10 @@ def checkpoint(plan):
             tmp.unlink(missing_ok=True)
 
 
-def restore(plan):
+def restore(plan, prior=None):
     task = plan["task"]
     try:
-        checksum, data = plan["checkpoint"].read_text(encoding="utf-8").split("\n",1)
+        checksum, data = (prior or plan["checkpoint"]).read_text(encoding="utf-8").split("\n",1)
         if hashlib.sha256(data.encode()).hexdigest()!=checksum:
             return
         snap = json.loads(data)
@@ -124,12 +155,16 @@ def restore(plan):
 
 def clear_checkpoints(task):
     for part in task.parts:
-        path = part["checkpoint"]
-        try:
-            path.unlink(missing_ok=True)
-            path.parent.rmdir()
-        except OSError:
-            pass  # Other groups may still have files in the same directory.
+        # A successfully imported legacy checkpoint is consumed only after the
+        # whole deck is published. A failed run leaves the original recoverable.
+        for path in (part["checkpoint"],part.get("legacy_checkpoint")):
+            if not path:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+                path.parent.rmdir()
+            except OSError:
+                pass  # Other groups may still have files in the same directory.
 
 
 def validate(task, row):
@@ -216,4 +251,4 @@ def collect(plan):
             task.staged.append(row)
             digest.append([row["slide"]["source"],row["slide"]["start"],row["title"],
                 row["body"].split("\n## 补充",1)[0].strip()[:220]])
-    return plan["prompt"]+"\n【最终汇总】各组均已核验。禁止重做页面，只能提交记忆清单。JSON 字符串中的 LaTeX 反斜杠必须写成双反斜杠。合并跨页重复信息，仅提交每份课件的精简记忆清单，调用 coach_finish 后统一保存。可用 coach_draft 按页核对讲义原文。以下仅为索引数据："+json.dumps(digest,ensure_ascii=False)
+    return plan["prompt"]+"\n【最终汇总】各组均已核验。禁止重做页面，只能提交记忆清单。JSON 字符串中的 LaTeX 反斜杠必须写成双反斜杠。合并跨页重复信息，仅提交每份课件的精简记忆清单，调用 coach_finish 后统一保存。可用 coach_draft 按页核对讲义原文。以下仅为索引数据："+json.dumps(digest,ensure_ascii=False)+lecture_map.summary_hint(task)

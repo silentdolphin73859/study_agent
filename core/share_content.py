@@ -349,7 +349,7 @@ def inventory(conn, doc, log_dir, invalid=None):
     if has_table(conn, "question_bank_items"):
         from . import question_bank_repair, question_exam_tags
         alias = question_bank_repair.hidden_clause(conn, "q.id")
-        question_rows = conn.execute("SELECT id,chapter,payload FROM question_bank_items q "
+        question_rows = conn.execute("SELECT id,chunk_id,chapter,payload FROM question_bank_items q "
                                      f"WHERE doc_id=? AND source_hash=? AND {alias} ORDER BY rowid",
                                      (doc["id"], doc["content_hash"])).fetchall()
         question_ids = [row["id"] for row in question_rows]
@@ -362,6 +362,10 @@ def inventory(conn, doc, log_dir, invalid=None):
             record = _record(doc, QUESTION, _identity(QUESTION, item), item.get("stem"),
                              payload=payload, chapter=chapter)
             record["id"] = question_id(doc, item)
+            if item.get("coach_extracted") and item.get("coach_refs"):
+                # The DB anchor is a foreign key, not a visible citation.  A scoped
+                # export carries just its reference hash, never the source text.
+                record["chunk_id"] = row["chunk_id"]
             tag = question_exam_tags.export_tag(exam_tags.get(row["id"]), item, row["chapter"])
             if tag:
                 record["exam_tag"] = tag
@@ -550,6 +554,39 @@ def reroute_point_references(conn, source_hash):
                          (row["kp_id"], row["reference"]))
 
 
+def relink_textbook(conn, source_hash):
+    """Resolve only unassigned imports when their exact textbook arrives."""
+    key = "content:" + source_hash
+    book = by_source(conn, {"key": key})
+    if not book or not conn.execute("SELECT 1 FROM documents WHERE id=? AND role='textbook'",
+                                    (book["id"],)).fetchone():
+        return
+    if has_table(conn, "question_bank_items"):
+        # Old schemas without a manual marker are left alone rather than
+        # second-guessing how a user classified a previously imported item.
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(question_bank_items)")}
+        if "manual_chapter" in fields:
+            questions = conn.execute(
+                "SELECT id,payload FROM question_bank_items WHERE COALESCE(chapter,'')='' "
+                "AND NOT manual_chapter AND json_valid(payload) AND instr(payload,'portable_chapter')>0"
+            ).fetchall()
+            for q in questions:
+                payload = json.loads(q["payload"])
+                target = payload.get("portable_chapter") if isinstance(payload, dict) else None
+                if not isinstance(target, dict) or target.get("key") != key or not payload.get("share_source_id"):
+                    continue
+                chapter = _local_chapter(conn, target, book)
+                if not chapter:
+                    continue
+                conn.execute("UPDATE question_bank_items SET chapter=? WHERE id=?", (chapter, q["id"]))
+                if has_table(conn, "question_exam_tag"):
+                    conn.execute("UPDATE question_exam_tag SET chapter_key=? WHERE question_id=? "
+                                 "AND COALESCE(chapter_key,'')=''", (chapter, q["id"]))
+    if has_table(conn, "study_coach_outputs"):
+        from . import share_coach
+        share_coach.relink_textbook(conn, book, key)
+
+
 def report(outcomes):
     counts = {"success": 0, "skipped": 0, "unclassified": 0}
     locations = defaultdict(int)
@@ -562,6 +599,71 @@ def report(outcomes):
         if reason:
             issues.append({"id": record["id"], "title": record["title"], "status": status, "reason": reason})
     return {**counts, "locations": dict(locations), "issues": issues}
+
+
+COACH_QUESTION_REFS = ("coach_refs", "coach_answer_refs", "coach_figures", "coach_answer_figures")
+
+
+def relink_question_files(conn, doc_id, mapped):
+    """Relink only imported citations with a verified (path, source revision) pair."""
+    if not mapped or not has_table(conn, "question_bank_items"):
+        return
+    rows = conn.execute("SELECT q.id,q.payload FROM question_bank_items q JOIN documents d "
+                        "ON q.doc_id=d.id AND q.source_hash=d.content_hash WHERE q.doc_id=?",
+                        (doc_id,)).fetchall()
+    for row in rows:
+        item = json.loads(row["payload"])
+        if not item.get("share_source_id") or not item.get("coach_extracted"):
+            continue
+        changed = False
+        for field in COACH_QUESTION_REFS:
+            for ref in item.get(field) or []:
+                if not isinstance(ref, dict):
+                    continue
+                key = (ref.get("file"), ref.get("version"))
+                if all(isinstance(k, str) for k in key) and key in mapped and key != mapped[key]:
+                    ref["file"], ref["version"] = mapped[key]
+                    ref["name"] = Path(ref["file"]).name
+                    changed = True
+        if changed:
+            conn.execute("UPDATE question_bank_items SET payload=? WHERE id=?", (canonical(item), row["id"]))
+
+
+def _coach_question_anchor(conn, doc, record, item, id_map):
+    """Restore the private FK used by StudyCoach._anchor, keeping page citations separate."""
+    if item.get("coach_extracted") is not True or not item.get("coach_refs"):
+        return None
+    for field in COACH_QUESTION_REFS:
+        refs = item.get(field, [])
+        if not isinstance(refs, list):
+            return None
+        for ref in refs:
+            if (not isinstance(ref, dict) or type(ref.get("start")) is not int
+                    or type(ref.get("end")) is not int or not 1 <= ref["start"] <= ref["end"]):
+                return None
+            if ref.get("source") == "book":
+                ids = ref.get("chunk_ids")
+                if not isinstance(ids, list) or not ids or any(type(k) is not int or k not in id_map for k in ids):
+                    return None
+                ref["chunk_ids"] = [id_map[k] for k in ids]
+                continue
+            filename, version = ref.get("file"), ref.get("version")
+            if (not isinstance(filename, str) or not filename or "\\" in filename or ":" in filename
+                    or any(part in ("", ".", "..") for part in filename.split("/"))
+                    or not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,20}:-?[0-9]{1,20}", version)):
+                return None
+    if "chunk_id" in record:
+        old = record["chunk_id"]
+        return id_map.get(old) if type(old) is int else None
+    # Version 2 packages made before the FK was exported point to the first
+    # chunk of the *same* source. Early one-question packages have no chunks.
+    local = conn.execute("SELECT id FROM chunks WHERE doc_id=? ORDER BY ord,id LIMIT 1", (doc["id"],)).fetchone()
+    if local:
+        return local[0]
+    if doc.get("status") == "coach_raw" and document_extra(doc).get("source_context_partial"):
+        return conn.execute("INSERT INTO chunks(doc_id,ord,text,source_ref) VALUES(?,0,'','原件引用')",
+                            (doc["id"],)).lastrowid
+    return None
 
 
 def import_questions(conn, doc, records, id_map, conflict):
@@ -605,7 +707,10 @@ def import_questions(conn, doc, records, id_map, conflict):
             item[field] = [{"chunk_id": id_map[ref["chunk_id"]], "ref": str(ref.get("ref") or "")}
                            for ref in (refs if isinstance(refs, list) else []) if isinstance(ref, dict)
                            and type(ref.get("chunk_id")) is int and ref["chunk_id"] in id_map]
-        if not item["refs"] or payload.get("answer_refs") and not item["answer_refs"]:
+        anchor = item["refs"][0]["chunk_id"] if item["refs"] else None
+        if not payload.get("refs") and item.get("coach_extracted"):
+            anchor = _coach_question_anchor(conn, doc, row, item, id_map)
+        if anchor is None or payload.get("answer_refs") and not item["answer_refs"]:
             hold(conn, doc, row, "目标库找不到原题或答案的切块")
             report.append((row, "unclassified", "目标库找不到原题或答案的切块"))
             continue
@@ -618,6 +723,7 @@ def import_questions(conn, doc, records, id_map, conflict):
             receiving_chapter = conn.execute("SELECT chapter FROM question_bank_items WHERE id=?", (hit[0],)).fetchone()[0]
             tagged = question_exam_tags.import_tag(conn, hit[0], hit[1], receiving_chapter, row.get("exam_tag"), conflict)
             answered = question_exam_tags.import_reference(conn, hit[0], hit[1], row.get("exam_reference_answer"))
+            clear_hold(conn, doc, row)
             if tagged or answered:
                 report.append((row, "success", "已补入考点或 AI 参考答案"))
                 continue
@@ -625,6 +731,8 @@ def import_questions(conn, doc, records, id_map, conflict):
             continue
         if hit and conflict == "merge":
             item = {**hit[1], "answer": item["answer"], "answer_refs": item["answer_refs"],
+                    **{k: item[k] for k in ("coach_answer_refs", "coach_answer_figures", "coach_answer_check",
+                                             "answer_status") if k in item},
                     "source_tag": item["source_tag"], "share_source_id": item["share_source_id"]}
             chapter = hit[1].get("chapter") or chapter
         ident = hit[0] if hit else question_bank._signature([doc["id"], *question_bank._item_key(item)])[:28]
@@ -633,7 +741,7 @@ def import_questions(conn, doc, records, id_map, conflict):
         conn.execute("INSERT INTO question_bank_items(id,doc_id,chunk_id,source_hash,chapter,payload) VALUES(?,?,?,?,?,?) "
                      "ON CONFLICT(id) DO UPDATE SET chunk_id=excluded.chunk_id,source_hash=excluded.source_hash,"
                      "chapter=CASE WHEN question_bank_items.manual_chapter THEN question_bank_items.chapter ELSE excluded.chapter END,"
-                     "payload=excluded.payload", (ident, doc["id"], item["refs"][0]["chunk_id"], doc["content_hash"], chapter, canonical(item)))
+                     "payload=excluded.payload", (ident, doc["id"], anchor, doc["content_hash"], chapter, canonical(item)))
         existing[key] = (ident, item)
         receiving_chapter = conn.execute("SELECT chapter FROM question_bank_items WHERE id=?", (ident,)).fetchone()[0]
         question_exam_tags.import_tag(conn, ident, item, receiving_chapter, row.get("exam_tag"), conflict)

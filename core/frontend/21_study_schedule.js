@@ -128,8 +128,81 @@ async function mountStudySchedule(){
   }catch(e){if(mini.isConnected)mini.textContent=e.message;}
 }
 
+// This calendar is shared by all subjects. Saving replaces every old session,
+// including dates outside the requested window. Compare against an untouched
+// snapshot even if the user changes subjects or days several times.
+function studyPlanCounts(plan){
+  const counts=new Map();
+  for (const slot of plan?.slots || []){
+    const name=plan.preferences.subjects[slot.subject]?.name;
+    if(name)counts.set(name,(counts.get(name)||0)+1);
+  }
+  return counts;
+}
+function studyPlanImpact(previous,plan=null){
+  const old=studyPlanCounts(previous);
+  const details=[], warnings=[];
+  let review=false;
+  if(previous){
+    const dates=(previous.slots||[]).map(s=>s.day).sort();
+    const names=[...old].map(([name,n])=>esc(name)+' '+n+' 次').join('、');
+    const range=dates.length ? '（'+esc(dates[0])+' 至 '+esc(dates.at(-1))+'）' : '';
+    details.push('<strong>当前共 '+dates.length+' 次自习</strong>'+range+(names?'<br>'+names:''));
+    details.push('课程表由所有学科共用。写入后会替换全部旧自习及偏好，所有上课安排保留。');
+  }
+  if(plan){
+    const {start,weeks,subjects}=plan.preferences;
+    const stop=studyOffset(start,weeks*7-1);
+    const next=studyPlanCounts(plan);
+    const selected=new Set(subjects.map(s=>s.name));
+    const missing=new Map();
+    for(const item of plan.short){
+      const name=subjects[item.subject].name;
+      const row=missing.get(name)||{count:0,weeks:[]};
+      row.count+=item.count;
+      row.weeks.push(item.week);
+      missing.set(name,row);
+    }
+    details.push('新计划覆盖 '+esc(start)+' 至 '+esc(stop)+'。');
+    if(!plan.slots.length){
+      warnings.push('没有可写入的自习，原有课程表不变。请返回调整时长、频率或休息日。');
+    }else{
+      const outside=(previous?.slots||[]).filter(s=>s.day<start||s.day>stop);
+      if(outside.length){
+        warnings.push('新日期范围外的 '+outside.length+' 次旧自习也会移除。');
+        review=true;
+      }
+      const removed=[...old].filter(([name])=>!selected.has(name));
+      if(removed.length){
+        warnings.push('未选中的学科将不再有自习。'+removed.map(([name,n])=>esc(name)+'（原 '+n+' 次）').join('、'));
+        review=true;
+      }
+    }
+    if(missing.size){
+      const total=plan.short.reduce((n,item)=>n+item.count,0);
+      const lines=[...missing].map(([name,info])=>{
+        const kept=next.get(name)||0;
+        return esc(name)+'已排 '+kept+' 次，缺 '+info.count+' 次（第 '+info.weeks.join('、')+' 周）';
+      });
+      warnings.push('<strong>'+total+' 次未排下</strong><br>'+lines.join('<br>'));
+      if(plan.slots.length){
+        warnings.push('仅写入预览中的时段，未排下的次数不会自动顺延。可返回调整优先级或增加可用日期。');
+        review=review || !!previous;
+      }
+    }
+    const reduced=[...old].filter(([name,n])=>selected.has(name)&&(next.get(name)||0)<n);
+    if(reduced.length&&plan.slots.length){
+      warnings.push('自习次数减少。'+reduced.map(([name,n])=>esc(name)+' '+n+' → '+(next.get(name)||0)+' 次').join('、'));
+      review=true;
+    }
+  }
+  return (details.length?'<div class="sp-hint" data-sp-scope style="overflow-wrap:anywhere">'+details.join('<br>')+'</div>':'')+
+    (warnings.length?'<div class="sp-warn" data-sp-impact style="overflow-wrap:anywhere">'+warnings.join('<br>')+'</div>':'')+
+    (review?'<label class="sp-line"><input required type="checkbox" data-sp-ack>我已核对以上变化，同意按预览替换全部旧自习。</label>':'');
+}
+
 function studyDefaults(state,request){
-  const p=state.plan?.preferences || {start:state.today,weeks:2,subjects:[],prefer:'any',limit:2,gap:15,buffer:20,
+  const p=state.plan ? JSON.parse(JSON.stringify(state.plan.preferences)) : {start:state.today,weeks:2,subjects:[],prefer:'any',limit:2,gap:15,buffer:20,
     weekend:'none',off:[]};
   if(!p.weekend){
     const prior=new Set((p.windows||[]).flatMap(w=>w.days));
@@ -141,8 +214,8 @@ function studyDefaults(state,request){
   const names=SUBJ.list.map(s=>s.name).filter(n=>request.includes(n)&&!SUBJ.list.some(s=>s.name!==n&&s.name.includes(n)&&request.includes(s.name)&&!request.replaceAll(s.name,'').includes(n)));
   if(names.length||!p.subjects.length) p.subjects=(names.length?names:[subjCurName()]).map(name=>
     p.subjects.find(s=>s.name===name)||{name,times:3,minutes:45,priority:2,goal:'巩固基础'});
-  const n=tok=>Number(tok)||'一二三四五六七'.indexOf(tok)+1;
-  const freq=request.match(/每(?:周|星期)\s*([1-7一二三四五六七])\s*[次天]/);
+  const n=tok=>tok==='两'?2:Number(tok)||'一二三四五六七'.indexOf(tok)+1;
+  const freq=request.match(/每(?:周|星期)\s*([1-7一二两三四五六七])\s*[次天]/);
   const duration=request.match(/每次\s*(\d+)\s*(分钟|小时)/);
   for(const s of p.subjects){
     if(freq) s.times=n(freq[1]);
@@ -179,6 +252,7 @@ async function openStudyPlanner(request=''){
   }
   function body(){
     if(step===0) return `<h3>这段时间想学什么？</h3>
+      ${studyPlanImpact(state.plan)}
       <p class="muted small">可以多选。每门课都能设置自己的目标、频率和优先级。</p>
       <div class="sp-wrap">${SUBJ.list.map(s=>`<button type="button" class="ghost" data-pick="${esc(s.name)}" aria-pressed="${p.subjects.some(c=>c.name===s.name)}">${esc(s.name)}</button>`).join('')}</div>
       <div class="sp-line"><input placeholder="其他学科或考试，如英语六级" maxlength="100" id="sp-custom"><button type="button" class="ghost" data-add>添加</button></div>
@@ -209,8 +283,7 @@ async function openStudyPlanner(request=''){
     const plan=preview.plan;
     return `<h3>${studyStats(plan)}</h3><p class="small muted">共 ${p.weeks} 周 · 上课前后各留 ${p.buffer} 分钟 · 学习间隔至少 ${p.gap} 分钟</p>
       ${plan.notes.map(n=>'<div class="sp-hint">'+esc(n)+'</div>').join('')}
-      ${plan.short.length?`<p class="sp-warn">有 ${plan.short.reduce((a,x)=>a+x.count,0)} 次未排下，涉及第 ${[...new Set(plan.short.map(x=>x.week))].join('、')} 周。可以返回调整，或仅保存已排时段。</p>`:''}
-      <p class="small muted">${state.plan?'写入后会替换此前安排的自习，保留原有课程。':'自习会直接写入总览的课程表。'}</p>
+      ${studyPlanImpact(state.plan,plan)}
       <div data-calendar></div>`;
   }
   function total(){
@@ -224,7 +297,7 @@ async function openStudyPlanner(request=''){
       <div class="sp-steps">${steps.map((label,i)=>`<span class="${i===step?'active':i<step?'passed':''}">${i+1} ${label}</span>`).join('')}</div>
       <form><div class="sp-body">${body()}</div>
       <div class="sp-warn" role="alert" hidden data-msg></div>
-      <footer><button type="button" class="ghost" data-back>${step?'上一步':'取消'}</button><button type="submit" class="act" ${step===3&&!preview.plan.slots.length?'disabled':''}>${step<2?'下一步':step===2?'自动排课并预览':'写入课程表'}</button></footer></form>`;
+      <footer><button type="button" class="ghost" data-back>${step?'上一步':'取消'}</button><button type="submit" class="act" ${step===3&&!preview.plan.slots.length?'disabled':''}>${step<2?'下一步':step===2?'自动排课并预览':state.plan?'替换自习':'写入课程表'}</button></footer></form>`;
     if(step===3) studyCalendar($('[data-calendar]',root),preview.calendar,true);
     total();
     weekendState();

@@ -1,4 +1,4 @@
-"""Launch v1.1.3 from the existing Render start command."""
+"""Launch v1.1.4 from the existing Render start command."""
 from __future__ import annotations
 
 import os
@@ -39,7 +39,19 @@ def demo_handler(base):
             self.close_connection = True
             self._json({"error": "在线示例仅供阅读和练习，请在本机版使用这项功能。"}, 403)
 
-        do_POST = _read_only
+        def do_POST(self):
+            # Send the refusal immediately, then discard a small pending body.
+            # Closing the socket with unread POST bytes can turn a 403 into a
+            # connection reset on Windows. Never parse or pass data to a route.
+            self._read_only()
+            length = self.headers.get("Content-Length", "")
+            if (not self.headers.get("Transfer-Encoding") and length.isascii()
+                    and length.isdecimal() and len(length) <= 5 and 0 < int(length) <= 16384):
+                try:
+                    self.connection.settimeout(.25)
+                    self.rfile.read1(int(length))
+                except OSError:
+                    pass
 
     return DemoHandler
 

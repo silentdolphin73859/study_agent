@@ -1,6 +1,7 @@
 """Read the existing question bank in the scope of a review course."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 
@@ -45,10 +46,31 @@ def view(conn, course_id, offset, question_type=None, tag=None):
         raise ValueError("考点筛选无效")
     course = review_selftest._course(conn, course_id)
     items = []
+    chapter_labels, source_only = [], 0
     if share_content.has_table(conn, "question_bank_items"):
         docs = question_bank._sources(conn)
         chapters, mapping, defaults = question_bank._catalog(conn, docs)
         scope = _course_scope(conn, course, docs, chapters, mapping, defaults)
         if any(scope):
             items = question_bank._visible_rows(conn, None, chapters, course_scope=scope)
-    return question_bank._question_page(conn, items, offset, (tag,) if tag else (), question_type or None, practice=True)
+            # Selected decks share the chapter pool. Source-only questions (including
+            # unassigned ones) are also present and must not be labelled as chapter matches.
+            active = {item["chapter"] for item in items}.intersection(scope[0])
+            chapter_labels = [entry["label"] for key, entry in chapters.items() if key in active]
+            source_only = sum(item["chapter"] not in active for item in items)
+    result = question_bank._question_page(conn, items, offset, (tag,) if tag else (), question_type or None, practice=True)
+    index, slot = [], 0
+    # The endpoint already loads this course's active questions. Index those rows in
+    # their original order, without disclosing additional text, answers, or local IDs.
+    for item in items:
+        current = item.get("exam_tag", {})
+        matches = (not tag or current.get("status") == "done" and current.get("tag") == tag)
+        matches = matches and (not question_type or item["question_type"] == question_type)
+        stable = {k: v for k, v in item.items() if k not in {"question_type", "practice_kind", "exam_tag"}}
+        value = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        index.append([hashlib.sha256(value.encode()).hexdigest()[:32], slot if matches else -1])
+        if matches:
+            slot += 1
+    result["practice_scope"] = {"chapters": chapter_labels, "source_only": source_only}
+    result["practice_index"] = index
+    return result

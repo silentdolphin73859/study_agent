@@ -65,11 +65,17 @@ def _norm(value):
 
 
 def _sources(conn):
+    # Imported lecture documents can live in an exam-materials folder. Their
+    # generated text is neither a source workbook nor a new chapter catalogue.
+    outputs = ({r[0] for r in conn.execute("SELECT DISTINCT document_id FROM study_coach_outputs")}
+               if share_content.has_table(conn,"study_coach_outputs") else set())
     docs = []
     for row in conn.execute("SELECT d.id,d.title,d.path,d.abs_path,d.role,d.corpus,d.content_hash,d.n_chunks,"
                             "EXISTS(SELECT 1 FROM pdf_question_material m WHERE m.doc_id=d.id "
                             "AND m.source_hash=d.content_hash) AS pdf_material_ready FROM documents d "
                             "WHERE d.n_chunks>0 AND d.status IN ('ok','partial')"):
+        if row["id"] in outputs:
+            continue
         doc = dict(row)
         folder = db.raw_folder(doc["path"])
         if not folder and doc["abs_path"]:
@@ -96,7 +102,9 @@ def _catalog(conn, docs, *, log_dir=None):
     for doc in docs:
         ident = doc["id"]
         listed = {}
-        for row in conn.execute("SELECT id,heading_path FROM chunks WHERE doc_id=? ORDER BY ord,id", (ident,)):
+        cursor = conn.execute("SELECT id,heading_path FROM chunks WHERE doc_id=? ORDER BY ord,id", (ident,))
+        rows = textbook.indexed_rows(conn, ident, cursor) if doc["kind"] == "textbook" else cursor
+        for row in rows:
             for crumb in str(row["heading_path"] or "").split(">")[1:]:
                 heading = _chapter_heading(crumb)
                 if heading:
@@ -196,7 +204,11 @@ def clear_data(conn, subject, payload):
                 if table in existing else 0 for table in tables}
 
     if payload.get("dry_run") is True:
-        return {"ok": True, "counts": counts()}
+        manual = 0
+        if "question_exam_tag" in existing and "locked" in {
+                x[1] for x in conn.execute("PRAGMA table_info(question_exam_tag)")}:
+            manual = conn.execute("SELECT count(*) FROM question_exam_tag WHERE locked=1").fetchone()[0]
+        return {"ok": True, "counts": counts(), "locked": manual}
     if payload.get("confirmed") is not True or not isinstance(payload.get("expected"), dict):
         raise ValueError("请先查看数量并确认清除")
 
@@ -249,12 +261,24 @@ def _visible_rows(conn, chapter, chapters, ident=None, *, source_id=None, course
         params.extend(_json(sorted(values)) for values in course_scope)
     query = _active_query(conn) + "SELECT * FROM active" + (" WHERE " + where if where else "") + " ORDER BY seq"
     items = []
+    from . import workbook_appendix
+    by_digest = {}
     for row in conn.execute(query, params):
         item = json.loads(row["payload"])
+        if alerts := workbook_appendix.symbol_warnings(item):
+            item["source_alerts"] = alerts
+        if (item.get("type")=="choice" and item.get("coach_anchor") and not item.get("printed_section")
+                and not item.get("coach_workbook") and not (item.get("coach_answer_check") or {}).get("section")):
+            digest = row["content_hash"]
+            if digest not in by_digest:
+                by_digest[digest] = workbook_appendix.cached_choices(digest)
+            if section:=workbook_appendix.printed_choice(item,by_digest[digest]):
+                item["printed_section"]=section
         group = row["chapter"] if row["chapter"] in chapters else ""
         items.append({**item, "id": row["id"], "title": row["title"], "doc_id": row["doc_id"],
                       "share_item_id": share_content.question_id(row, item),
                       "chapter": group, "chapter_name": chapters[group]["label"] if group else _UNASSIGNED})
+    workbook_appendix.warn_pasted_answer(items)
     return items
 
 
@@ -313,12 +337,41 @@ def _practice_kind(item):
     section = (item.get("coach_workbook") or {}).get("section_type")
     specific = {"single_choice": "single", "multiple_choice": "multiple", "true_false": "judgment",
                 "matching": "single", "comparison": "single"}
-    return specific.get(section) or _original_question_type(item) or _question_type(item)
+    if section in specific:
+        return specific[section]
+    original = _original_question_type(item)
+    if original == "choice":
+        heading = str((item.get("coach_answer_check") or {}).get("section") or item.get("printed_section") or "")
+        if re.search(r"(?:多项|多重|多选)选择题$|多选题$", heading):
+            return "multiple"
+        if re.search(r"(?:最佳|单项|配伍|单一)选择题$|单选题$", heading):
+            return "single"
+    return original or _question_type(item)
+
+
+def _printed_order(items):
+    """Restore printed order only in slots with comparable source anchors.
+
+    Successful stage batches can arrive out of order. Keep unanchored items
+    and other sources in their original slots, without altering saved IDs.
+    """
+    groups = {}
+    for slot, row in enumerate(items):
+        anchor=row.get("coach_anchor")
+        if (isinstance(anchor,(list,tuple)) and len(anchor)==2
+                and all(type(x) is int for x in anchor) and anchor[0]>0 and anchor[1]>=0):
+            group=(row.get("chapter"),row.get("doc_id"))
+            groups.setdefault(group,[]).append(slot)
+    for slots in groups.values():
+        ordered=sorted((items[i] for i in slots),key=lambda r:tuple(r["coach_anchor"]))
+        for i,row in zip(slots,ordered):
+            items[i]=row
 
 
 def _question_page(conn, items, offset, tags, question_type, *, all_chapters=False, practice=False):
     from . import question_exam_tags
 
+    _printed_order(items)
     question_exam_tags.decorate(conn, items)
     result = {"exam_distribution": question_exam_tags.distribution(items, by_chapter=all_chapters)}
     if tags:

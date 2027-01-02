@@ -8,10 +8,11 @@
 // 「名词解释」（`termsCard()`）与学习导图、整理入口同页展示。
 let KP_PAGE_SUBJECT = '';
 async function viewKps(){
+  const pageActive = activeView.bind(null,'kps',navigationEpoch);
   if (!SUBJ.loaded) await subjLoad();
   const pageSubject = SUBJ.loaded ? SUBJ.cur : '';
   const [{knowledge_points: kps},coach] = await Promise.all([api('/api/kps'),api('/api/study-coach/library?kind=lecture')]);
-  if (!pageSubject || SUBJ.cur !== pageSubject || CURRENT !== 'kps') return;
+  if (!pageSubject || SUBJ.cur !== pageSubject || !pageActive()) return;
   if (KP_PAGE_SUBJECT !== pageSubject) COACH_MAP.chapter = '';
   KP_PAGE_SUBJECT = pageSubject;
   if (MINDMAP.mode === 'textbook'){
@@ -42,11 +43,9 @@ async function viewKps(){
       <table><thead><tr><th>选择</th><th>知识点</th><th>掌握度</th><th>下次复习</th></tr></thead><tbody>${rows}</tbody></table>
     </div>` : ''}`;
   if (coach.enabled){
-    mountCoachTerms();
-    mountCoachMapList(coach.outputs);
+    await Promise.all([mountCoachTerms(),mountCoachMapList(coach.outputs)]);
   } else {
-    mountTerms();
-    mountMindmap();
+    await Promise.all([mountTerms(),mountMindmap()]);
   }
 }
 

@@ -220,7 +220,7 @@ def _load_lectures(conn):
     return result
 
 
-def _get_index(conn, db_path: Path, log_dir: Path, readable_versions, allow_build: bool):
+def _get_index(conn, db_path: Path, log_dir: Path, readable_versions, allow_build: bool, *, target=None):
     sig = (_manifest(db_path, log_dir), tuple(sorted(readable_versions or ())))
     with _LOCK:
         if sig in _CACHE:
@@ -231,6 +231,9 @@ def _get_index(conn, db_path: Path, log_dir: Path, readable_versions, allow_buil
         records = _load_records(conn, log_dir, readable_versions)
         if not records:
             raise ValueError("当前学科还没有可用的课件知识点，请先整理课件")
+        lookup = {(p["doc_id"], p["kp_id"]): i for i, p in enumerate(records)}
+        if target is not None and target not in lookup:
+            raise ValueError("没有找到这条已完成的课件知识点，请刷新后重试")
         raw = embed.embed_documents_cached([point["text"] for point in records])
         vectors = np.asarray(raw, dtype=np.float32)
         if vectors.ndim != 2 or vectors.shape[0] != len(records):
@@ -241,7 +244,7 @@ def _get_index(conn, db_path: Path, log_dir: Path, readable_versions, allow_buil
         vectors = vectors / np.where(norms > 0, norms, 1.0)
         df = Counter(t for point in records for t in point["tokens"])
         result = {"records": records, "vectors": vectors,
-                  "lookup": {(p["doc_id"], p["kp_id"]): i for i, p in enumerate(records)},
+                  "lookup": lookup,
                   "df": df, "signature": sig}
         if _manifest(db_path, log_dir) != sig[0]:
             raise ValueError("资料在建立索引时发生变化，请再试一次")
@@ -319,6 +322,37 @@ def _same_parent(left, right):
     return len(a) >= 3 and len(b) >= 3 and a[:-1] == b[:-1]
 
 
+def _excerpt_window(text, title_terms, context_terms):
+    """Rank verbatim windows inside a cited block. Never splice distant sentences."""
+    width = 220
+    if not title_terms and not context_terms:
+        return 0, text[:width]
+    # Keep work bounded even when an old database holds a whole OCR page in one row.
+    limit = min(len(text), 12288)
+    last = max(0, limit - width)
+    starts = {0, last}
+    if last:
+        starts.update(range(0, last, width // 3))
+        boundary = -18
+        for m in re.finditer(r"[。！？；]\s*|[.!?;]\s+|(?=【)", text[:last]):
+            if m.end() >= boundary + 18:
+                boundary = m.end()
+                starts.add(boundary)
+    best, pos = -1.0, 0
+    for start in sorted(starts):
+        part = text[start:start+width]
+        matches = _tokens(part)
+        # Unique terms only. Long matches and the title carry more evidence than generic overlap.
+        def value(terms):
+            return sum(min(6, len(t)) - 1 for t in terms.intersection(matches))
+        score = 3 * value(title_terms) + value(context_terms)
+        if score and (start == 0 or text[start-1] in "。！？； " or text[start] == "【"):
+            score *= 1.035
+        if score > best:
+            best, pos = score, start
+    return best, text[pos:pos+width].strip()
+
+
 def _evidence(conn, records):
     requests = []
     ids = set()
@@ -338,6 +372,8 @@ def _evidence(conn, records):
     for point in records:
         found = []
         seen = set()
+        title_terms = _tokens(point.get("name", ""))
+        context_terms = _tokens(point.get("summary", ""))
         for source in point["sources"]:
             for cid in source["chunk_ids"]:
                 row = rows.get(cid)
@@ -351,15 +387,15 @@ def _evidence(conn, records):
                 kind = point["material_kinds"].get(cid, "")
                 is_image = (kind == "图片理解" or (not kind and
                             (source["figure_desc"] or "图" in ref)))
-                found.append({"chunk_id": cid, "page": ref,
-                              "excerpt": text[:220] + ("…" if len(text) > 220 else ""),
-                              "image_description": is_image,
-                              "sparse": len(text) < 30})
-                if len(found) >= 2:
-                    break
-            if len(found) >= 2:
-                break
-        requests.append(found)
+                score, excerpt = _excerpt_window(text, title_terms, context_terms)
+                found.append((score, {"chunk_id": cid, "page": ref,
+                                     "excerpt": excerpt,
+                                     "partial_excerpt": len(text) > len(excerpt),
+                                     "source_type": "textbook" if "evidence_doc_id" in point else "slide",
+                                     "image_description": is_image,
+                                     "sparse": len(excerpt) < 30}))
+        found.sort(key=lambda x: (x[1]["sparse"], -x[0]))
+        requests.append([item for _, item in found[:2]])
     return requests
 
 
@@ -390,7 +426,7 @@ def find_links(doc_id: int, kp_id: str, *, db_path, log_dir,
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("BEGIN")
-        index, reused = _get_index(conn, db_path, log_dir, readable_versions, allow_build)
+        index, reused = _get_index(conn, db_path, log_dir, readable_versions, allow_build, target=(did,kid))
         current = index["lookup"].get((did, kid))
         if current is None:
             raise ValueError("没有找到这条已完成的课件知识点，请刷新后重试")

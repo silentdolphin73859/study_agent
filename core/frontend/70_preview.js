@@ -23,7 +23,8 @@ async function chapterQuestionsManage(mode){
     const body = {mode, doc_id:docId, chapter, expected_subject: mode === 'preview' ? PV.subject : BOOKKP.subject};
     const result = await api('/api/chapter-questions', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     if (!result.items.length) return toast('本章没有可删除的题目');
-    modal(`<h2>批量删除本章题目</h2><p class="small muted">教材知识点须至少保留一道回忆题。删除前会备份章节结果。</p>
+    const hint = mode === 'preview' ? '只删除选中的预习回忆题，保留预习正文、题库和自测。' : '教材知识点须至少保留一道回忆题。';
+    modal(`<h2>批量删除本章题目</h2><p class="small muted">${hint}删除前会备份章节结果。</p>
       <div style="max-height:50vh;overflow:auto">${result.items.map(x => `<label style="display:block;padding:6px"><input type="checkbox" class="chapter-question-ck" value="${esc(x.id)}"> <span class="muted">${esc(x.group)}：</span>${esc(x.question)}</label>`).join('')}</div>
       <div class="row"><button class="ghost" id="cq-all">全选</button><button class="ghost" id="cq-delete">删除所选</button><button class="ghost" onclick="closeModal()">取消</button></div>`);
     $('#cq-all').onclick = () => document.querySelectorAll('.chapter-question-ck').forEach(x => x.checked = true);
@@ -84,19 +85,29 @@ async function textbookBatchPlan(){
     const started = await api('/api/textbook-batch/start', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({token:plan.token, confirmed:true})});
     if (!started || !started.started) throw new Error((started && started.error) || '任务未启动');
-    toast('批量任务已开始'); textbookBatchWatch();
+    toast('批量任务已开始'); textbookBatchWatch(true);
   } catch(e){ toast('批量任务未启动：' + e.message); }
 }
-async function textbookBatchWatch(){
+async function textbookBatchWatch(watching=false){
   if (textbookBatchTimer) return;
+  const subject = PV.subject;
   try {
     const s = await api('/api/textbook-batch/progress');
-    const el = document.querySelector('#textbook-batch-progress-' + s.mode);
+    if (!pvCurrent(subject) || (!s.active && !watching)) return;
+    const current = s.mode === 'preview' && Number(s.doc_id) === PV.docId;
+    if (current && !s.active){
+      // 保留所在章节，刷新后再放回本次处理回执。
+      for (const item of s.items || []) delete PV.arts[pvKeyOf(item.chapter)];
+      PV.prog = null;
+      await pvLoadChapters();
+      if (!pvCurrent(subject, Number(s.doc_id))) return;
+    }
+    const el = current && document.querySelector('#textbook-batch-progress-preview');
     if (el && s.total){
       const failures = (s.items || []).filter(x => x.status === 'failed');
       el.innerHTML = `<div class="small" style="padding:10px">${s.active ? '批量处理中' : '批量处理结束'}：${s.done}/${s.total} 章${s.active ? ' · 当前第' + s.chapter + '章' : ''}${failures.length ? ' · 失败 ' + failures.length + ' 章：' + failures.map(x => '第' + x.chapter + '章 ' + esc(x.error)).join('；') : ''}</div>`;
     }
-    if (s.active) textbookBatchTimer = setTimeout(() => { textbookBatchTimer = null; textbookBatchWatch(); }, 1500);
+    if (s.active) textbookBatchTimer = setTimeout(() => { textbookBatchTimer = null; textbookBatchWatch(true); }, 1500);
   } catch(e){ /* 页面关闭时无需提示 */ }
 }
 
@@ -119,8 +130,28 @@ function pvPageLabel(ch){
 }
 function pvChapKey(ch){ return 'ch' + (ch && ch.no || 0); }
 
+function pvCurrent(subject, doc=PV.docId){
+  return CURRENT === 'preview' && SUBJ.cur === subject && subject === PV.subject && doc === PV.docId;
+}
+
+// 生成任务的 error 描述任务结果。HTTP 请求本身仍然成功，须保留失败状态和重试信息。
+async function pvReadProgress(){
+  const response = await fetch('/api/preview/progress', {cache:'no-store'});
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const data = await response.json();
+  if (!data || data.kind !== 'preview') throw new Error('预习状态不可用');
+  if (data.status === 'skipped') return {...data, status:'done', percent:100, note:'已复用上次预习'};
+  return data;
+}
+
 async function viewPreview(){
-  PV.subject = SUBJ.cur;
+  if (PV.subject !== SUBJ.cur){
+    Object.assign(PV, {docId:0, title:'', chapters:[], sel:{ch:0, sec:null}, open:{}, busy:{}, mobile:false});
+  }
+  const subject = PV.subject = SUBJ.cur;
+  PV.prog = null;
+  PV.arts = {};
+  clearTimeout(textbookBatchTimer); textbookBatchTimer = null;
   const box = $('#view');
   if (!box) return;
   if (PV.timer){ clearInterval(PV.timer); PV.timer = null; }
@@ -129,6 +160,7 @@ async function viewPreview(){
     <div class="empty" id="pv-loading">正在读取教材与章节…</div>`;
   PV.loading = true;
   await pvLoadOptions();
+  if (!pvCurrent(subject)) return;
   textbookBatchWatch();
   PV.loading = false;
   // 窗口尺寸变化时重渲染一次，保证窄屏单栏/宽屏两栏切换正确（用 matchMedia，
@@ -141,18 +173,19 @@ async function viewPreview(){
   }
   // 若后台已经有预习任务在跑（例如刚刷新页面），把进度条接回来
   try {
-    const p = await api('/api/preview/progress');
-    if (p && p.active){
+    const p = await pvReadProgress();
+    if (p.active && pvCurrent(subject, Number(p.doc_id))){
       PV.prog = p;
-      if (p.active) pvWatchProgress();
-      else pvRender();
+      pvWatchProgress();
     }
   } catch(e){ /* 进度接口不可用不影响页面 */ }
 }
 
 async function pvLoadOptions(){
+  const subject = PV.subject;
   try {
     const d = await api('/api/preview/options');
+    if (!pvCurrent(subject)) return;
     PV.enabled = d.enabled || {enabled:false, hint:'', switch:'PREVIEW_ENABLED'};
     PV.docs = d.textbooks || [];
     if (!PV.docs.length){ pvRenderNoTextbook(); return; }
@@ -162,6 +195,7 @@ async function pvLoadOptions(){
     }
     await pvLoadChapters();
   } catch(e){
+    if (!pvCurrent(subject)) return;
     $('#view').innerHTML = `<div class="pv-top"><div><h2>📖 预习</h2></div></div>
       <div class="empty">读不到预习数据：${esc(e.message)}<br>
       <button class="ghost" onclick="viewPreview()">刷新</button></div>`;
@@ -176,8 +210,10 @@ function pvRenderNoTextbook(){
 }
 
 async function pvLoadChapters(){
+  const subject = PV.subject, doc = PV.docId;
   try {
-    const d = await api('/api/preview/chapters?doc_id=' + encodeURIComponent(PV.docId));
+    const d = await api('/api/preview/chapters?doc_id=' + encodeURIComponent(doc));
+    if (!pvCurrent(subject, doc)) return;
     if (d.ok === false){
       PV.chapters = [];
       PV.err = d.error || '这份教材未见章节结构（可能是扫描版或还没做完章级切块）。';
@@ -188,23 +224,21 @@ async function pvLoadChapters(){
     PV.title = d.title || (PV.docs.find(t => t.doc_id === PV.docId) || {}).title || '';
     PV.chapters = d.chapters || [];
     if (d.enabled) PV.enabled = d.enabled;
-    // 默认选中：第一章有产物的章 + 它的第一节；没有产物就停在第一章的章级空态
-    let ch = PV.chapters[0];
-    if (PV.sel.ch && PV.chapters.some(c => c.no === PV.sel.ch)) ch = PV.chapters.find(c => c.no === PV.sel.ch);
-    const firstDone = PV.chapters.find(c => (c.preview || {}).exists) || ch;
-    if (!PV.sel.ch || !PV.chapters.some(c => c.no === PV.sel.ch)){
-      PV.sel = {ch: firstDone ? firstDone.no : 0, sec: null};
+    const ready = c => c?.preview?.exists && c.preview.status !== 'failed';
+    let selected = PV.chapters.find(c => c.no === PV.sel.ch);
+    if (!selected){
+      selected = PV.chapters.find(ready) || PV.chapters[0];
+      PV.sel = {ch:selected?.no || 0, sec:null};
     }
-    if (firstDone && (firstDone.preview || {}).exists){
-      PV.open[firstDone.no] = PV.open[firstDone.no] !== false;
-      if (PV.sel.sec == null && PV.sel.ch === firstDone.no && !PV.arts[pvKeyOf(PV.sel.ch)]){
-        await pvEnsureArt(PV.sel.ch);
-        const art = PV.arts[pvKeyOf(PV.sel.ch)];
-        // 先展示章概览，再由学生选择小节。
-      }
-    }
+    if (selected?.preview?.exists) PV.open[selected.no] ??= true;
+    // 未选中的已展开章也不能保持“正在读取”或展示失效内容。
+    const opened = PV.chapters.filter(c => ready(c) && (PV.open[c.no] || c === selected));
+    await Promise.all(opened.map(c => pvEnsureArt(c.no)));
+    if (!pvCurrent(subject, doc)) return;
+    if (PV.sel.sec != null && !PV.arts[pvKeyOf(PV.sel.ch)]?.sections?.[PV.sel.sec]) PV.sel.sec = null;
     pvRender();
   } catch(e){
+    if (!pvCurrent(subject, doc)) return;
     PV.chapters = []; PV.err = '读不到章节：' + e.message;
     pvRender();
   }
@@ -217,7 +251,7 @@ function pvBadge(ch){
   const p = ch.preview || {};
   const running = PV.prog && PV.prog.active &&
     Number(PV.prog.doc_id) === Number(PV.docId) &&
-    String(PV.prog.chapter || '').indexOf(String(ch.no)) >= 0;
+    Number(String(PV.prog.chapter || '').match(/\d+/)?.[0]) === Number(ch.no);
   if (running) return {cls:'run', text:'⏳ 生成中'};
   if (p.status === 'failed') return {cls:'bad', text:'✗ 失败'};
   if (p.exists) return {cls:'ok', text:'✓ 已预习' + (p.n_subsections ? ' · ' + p.n_subsections + ' 小节' : '')};
@@ -225,6 +259,7 @@ function pvBadge(ch){
 }
 
 function pvRender(){
+  if (!pvCurrent(PV.subject)) return;
   const box = $('#view');
   if (!box) return;
   const chs = PV.chapters || [];
@@ -274,10 +309,8 @@ function pvChapHtml(ch){
   let body = '';
   if (open){
     if (p.status === 'failed'){
-      // 2026-10-27：失败章不再显示成"可查看的预习"，直接给错误与重试入口，
-      // 避免用户点「查看预习」只看到一句读不到产物、以为页面卡住。
       body = `<div class="pv-hint" style="color:var(--bad)">上一轮生成失败：${esc(p.error || '模型调用或输出解析失败')}
-        <br><span class="small muted">已自动提高 token 上限、缩短等模型槽位的时间；点下面「重新预习」重试（旧产物会先备份）。</span></div>`;
+        <br><span class="small muted">点「重新预习」可再次估算并重试。</span></div>`;
     } else if (p.exists){
       const art = PV.arts[pvKeyOf(ch.no)];
       if (!art) body = '<div class="pv-hint">正在读取小节…</div>';
@@ -346,6 +379,23 @@ function pvNormArtifact(raw){
     return {q: str(x.q || x.question || x.text || ''),
             a: str(x.a || x.answer || x.explain || '')};
   }).filter(x => x.q || x.a);
+  // 章节页段和原文块页段可以不同。一块可能跨两页，不能把整节首尾页套在每个出处上。
+  const sourcePages = new Map();
+  for (const src of Array.isArray(r.sources) ? r.sources : []){
+    if (!src?.chunk_id) continue;
+    const key = String(src.chunk_id);
+    if (!sourcePages.has(key)) sourcePages.set(key, new Set());
+    for (const page of Array.isArray(src.pages) && src.pages.length ? src.pages : [src.page]){
+      const n = Number(page);
+      if (Number.isSafeInteger(n) && n > 0) sourcePages.get(key).add(n);
+    }
+  }
+  const sourcePage = (id, fallback) => {
+    const nums = Array.from(sourcePages.get(String(id)) || []).sort((a,b)=>a-b);
+    if (!nums.length) return fallback;
+    if (nums.length > 1 && nums.at(-1) - nums[0] + 1 === nums.length) return nums[0] + '–' + nums.at(-1);
+    return nums.join('、');
+  };
   const secs = (Array.isArray(r.subsections) ? r.subsections
     : (Array.isArray(r.sections) ? r.sections
     : (Array.isArray(sm.sections) ? sm.sections : []))).map((s, i) => {
@@ -355,8 +405,13 @@ function pvNormArtifact(raw){
                           : 'p.' + pages[0]) : '');
     const ids = Array.isArray(s.chunk_ids) ? s.chunk_ids
       : (Array.isArray(s.material_block_ids) ? s.material_block_ids : []);
-    const sources = (Array.isArray(s.sources) && s.sources.length) ? s.sources
-      : ids.map(id => ({page: pages[0] || '', chunk_ids: [id]}));
+    const sources = (Array.isArray(s.sources) && s.sources.length)
+      ? s.sources.filter(Boolean).flatMap(x => {
+          const chunks = x.chunk_ids || x.blocks || (x.chunk_id ? [x.chunk_id] : []);
+          if (!Array.isArray(chunks) || !chunks.length) return [x];
+          return chunks.map(id => ({page:sourcePage(id, x.page || x.page_no || ''), chunk_ids:[id]}));
+        })
+      : ids.map(id => ({page:sourcePage(id, pages.length === 1 ? pages[0] : ''), chunk_ids:[id]}));
     return {
       no: s.no || (i + 1),
       title: str(s.title || s.name || ('第' + (i + 1) + '小节')),
@@ -386,16 +441,16 @@ function pvNormArtifact(raw){
 }
 
 async function pvEnsureArt(chNo){
-  const key = pvKeyOf(chNo);
-  if (PV.arts[key]) return PV.arts[key];
+  const key = pvKeyOf(chNo), cache = PV.arts;
+  if (cache[key]) return cache[key];
   try {
     const d = await api('/api/preview/doc?doc_id=' + encodeURIComponent(PV.docId) +
                         '&chapter=' + encodeURIComponent(chNo));
-    PV.arts[key] = (d && d.ok === false) ? {ok:false, error:d.error || '读不到产物'} : pvNormArtifact(d, chNo);
+    cache[key] = (d && d.ok === false) ? {ok:false, error:d.error || '读不到产物'} : pvNormArtifact(d, chNo);
   } catch(e){
-    PV.arts[key] = {ok:false, error:e.message};
+    cache[key] = {ok:false, error:e.message};
   }
-  return PV.arts[key];
+  return cache[key];
 }
 
 function pvViewerHtml(ch, art){
@@ -406,8 +461,11 @@ function pvViewerHtml(ch, art){
     <button class="ghost pv-back" data-pvact="back">← 返回章节</button>
     <span class="muted">${esc(PV.title || '')}</span> ›
     <b>第${ch.no}章 ${esc(ch.name || '')}</b>
-    ${secIdx != null && art && art.sections[secIdx] ? ` › ${esc(art.sections[secIdx].title)}` : ''}
+    ${secIdx != null && art?.sections?.[secIdx] ? ` › ${esc(art.sections[secIdx].title)}` : ''}
     <span class="pv-crumb-pg">${esc(pvPageLabel(ch))}</span></div>`;
+  if (p.status === 'failed'){
+    return crumb + `<div class="empty pv-empty">本章预习未完成。<br>${esc(p.error || '请重新预习。')}</div>`;
+  }
   if (!p.exists){
     return crumb + `<div class="empty pv-empty">这一章还没预习。<br>
       <span class="small">点左侧「预习本章」：先看费用预估，确认后由外接大模型生成；生成完这里按小节显示。</span></div>`;
@@ -429,9 +487,9 @@ function pvViewerHtml(ch, art){
         ${ov.difficulties.length ? `<div><b>难点</b><ul>${ov.difficulties.map(x => `<li>${pvText(x)}</li>`).join('')}</ul></div>` : ''}
         ${ov.prerequisites.length ? `<div><b>前置知识</b><ul>${ov.prerequisites.map(x => `<li>${pvText(x)}</li>`).join('')}</ul></div>` : ''}
       </div></details>
-      <div class="row" style="margin-top:10px">
+      ${art.sections.length ? `<div class="row" style="margin-top:10px">
         <button class="act" data-pvact="sec" data-ch="${ch.no}" data-i="0">从第一节开始</button>
-      </div>
+      </div>` : ''}
     </div>`;
   if (secIdx == null) return crumb + warnHtml + ovHtml;
   const s = art.sections[secIdx];
@@ -462,7 +520,7 @@ function pvViewerHtml(ch, art){
   });
   return crumb + warnHtml + `
     <div class="pv-card pv-sec-head">
-      <h3>${esc(s.title)}</h3>
+      <h3>${mdInline(s.title)}</h3>
       <div class="pv-sec-meta">${esc(s.page_label || '')}
         <span class="muted">· 小节 ${secIdx + 1} / ${art.sections.length}</span></div>
       ${s.why ? `<div class="pv-why"><b>这一小节要解决什么</b><div>${pvText(s.why)}</div></div>` : ''}
@@ -475,7 +533,7 @@ function pvBind(){
   if (!root) return;
   const sel = $('#pv-doc');
   if (sel) sel.onchange = async () => {
-    PV.docId = parseInt(sel.value, 10) || 0;
+    PV.docId = parseInt(sel.value, 10) || 0; PV.prog = null;
     PV.chapters = []; PV.sel = {ch:0, sec:null}; PV.arts = {}; PV.open = {};
     await pvLoadChapters();
   };
@@ -489,7 +547,7 @@ function pvBind(){
       if (!ch) return;
       PV.open[chNo] = !PV.open[chNo];
       if (ch.no !== PV.sel.ch){ PV.sel = {ch:ch.no, sec:null}; }
-      if (PV.open[chNo] && (ch.preview || {}).exists && !PV.arts[pvKeyOf(chNo)]){
+      if (PV.open[chNo] && ch.preview?.exists && ch.preview.status !== 'failed' && !PV.arts[pvKeyOf(chNo)]){
         await pvEnsureArt(chNo);
         const art = PV.arts[pvKeyOf(chNo)];
       }
@@ -548,8 +606,8 @@ async function pvStart(chNo, force){
     const lines = [
       '预计 ' + calls + ' 次调用｜成本上界 ' + costTxt + '｜章 ' + (pages ? (pages + ' 页') : '若干页'),
       '模型：' + (est.model || '默认配置') + (est.page_label ? '｜' + est.page_label : ''),
-      force ? '⚠ 这一章已有产物：重新预习会覆盖（旧产物会先备份）。' : '',
-      est.skip_would_happen ? '产物与材料都没变，后端可能直接跳过（0 调用、0 花费）。' : '',
+      force ? '重新预习会先备份原结果。生成失败时保留上一份可阅读的预习。' : '',
+      reusePreview ? '产物与材料都没变，后端可能直接跳过（0 调用、0 花费）。' : '',
       '确认后才开始调用外接大模型。'
     ].filter(Boolean);
     const ok = await confirmBox(force ? '重新预习这一章？' : '现在预习这一章？', lines.join('\n'));
@@ -575,47 +633,53 @@ async function pvStart(chNo, force){
 function pvRetryFromProgress(){
   const p = (typeof PV !== 'undefined' && PV.prog) ? PV.prog : {};
   const m = String(p.chapter || '').match(/(\d+)/);
-  if (!m || !PV.docId){ toast('没有可重试的章节'); return; }
+  if (!m || !pvCurrent(PV.subject, Number(p.doc_id))){ toast('没有可重试的章节'); return; }
   const ch = parseInt(m[1], 10);
   if (ch) pvStart(ch, true);
 }
 
 function pvWatchProgress(){
   if (PV.timer) return;
+  const subject = PV.subject;
+  let busy = false, failures = 0;
+  const stop = () => { clearInterval(timer); if (PV.timer === timer) PV.timer = null; };
   const tick = async () => {
-    if (!$('#view') || !document.querySelector('.pv-wrap')){
-      clearInterval(PV.timer); PV.timer = null; return;   // 离开页面就停
-    }
+    if (!pvCurrent(subject) || !document.querySelector('.pv-wrap')){ stop(); return; }
+    if (busy) return;
+    busy = true;
     try {
-      const p = await api('/api/preview/progress');
-      PV.prog = p;
-      renderProgress(p, '#pv-progress');
-      if (!p || !p.active){
-        clearInterval(PV.timer); PV.timer = null;
-        const done = p && p.status === 'done';
-        if (done) toast('预习完成：' + (p.chapter || '') + '已生成');
-        else if (p && p.status === 'failed') toast('预习未完成：' + (p.error || '未知原因'));
-        // 刷新章节状态，并自动选中刚生成的章
-        await pvLoadChapters();
-        const lastCh = parseInt(String(p && p.chapter || '').replace(/[^0-9]/g, ''), 10);
-        if (done && lastCh && PV.chapters.some(c => c.no === lastCh)){
-          PV.sel = {ch: lastCh, sec: null};
-          PV.open[lastCh] = true;
-          delete PV.arts[pvKeyOf(lastCh)];
-          await pvEnsureArt(lastCh);
-          const art = PV.arts[pvKeyOf(lastCh)];
-          // 保持章概览，避免一打开就进入密集内容。
-          pvRender();
+      const p = await pvReadProgress();
+      if (PV.timer !== timer || !pvCurrent(subject)) return;
+      failures = 0;
+      const current = Number(p.doc_id) === PV.docId;
+      if (current) PV.prog = p;
+      if (!p.active){
+        stop();
+        if (!current) return;
+        const ch = Number(String(p.chapter || '').match(/\d+/)?.[0]);
+        if (p.status === 'done') toast('预习完成：' + (p.chapter || ''));
+        else if (p.status === 'failed') toast('预习未完成：' + (p.error || '未知原因'));
+        if (ch && PV.chapters.some(c => c.no === ch)){
+          PV.sel = {ch, sec:null};
+          PV.open[ch] = true;
+          delete PV.arts[pvKeyOf(ch)];
         }
-      } else {
-        pvRender();
+        await pvLoadChapters();
+      } else if (current) {
+        renderProgress(p, '#pv-progress');
+        if (!document.querySelector('.pv-badge.run')) pvRender();
       }
     } catch(e){
-      clearInterval(PV.timer); PV.timer = null;
-    }
+      if (PV.timer !== timer || !pvCurrent(subject)) return;
+      if (++failures < 3) return;
+      stop();
+      PV.prog = null;
+      toast('暂时无法读取预习进度，请刷新查看结果。');
+      await pvLoadChapters();
+    } finally { busy = false; }
   };
+  const timer = PV.timer = setInterval(tick, 800);
   tick();
-  PV.timer = setInterval(tick, 800);
 }
 
 async function pvReload(){

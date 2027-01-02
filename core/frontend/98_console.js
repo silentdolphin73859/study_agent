@@ -20,6 +20,12 @@ const CONSOLE_STATES = {running:'处理中', done:'已回复', failed:'失败', 
 const CONSOLE_PHASES = {startup:'正在启动 DeepSeek Harness…', retrying:'启动超时，正在自动重试…',
   model:'模型正在处理…', saving:'正在核对并保存成果…'};
 
+function consoleTime(seconds){
+  const n=Math.max(0,Math.floor(seconds || 0));
+  const pad=v=>String(v).padStart(2,'0');
+  return (n>=3600?Math.floor(n/3600)+'小时':'')+(n>=60?pad(Math.floor(n/60)%60)+'分':'')+pad(n%60)+'秒';
+}
+
 function consolePost(path, body){
   return api('/api/console/' + path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
 }
@@ -88,6 +94,9 @@ async function viewConsole(){
       </section>
       <aside class="card console-tasks" aria-label="运行任务">
         <div class="console-task-head"><h2>任务进度</h2><button type="button" class="ghost" id="console-refresh">刷新</button></div>
+        <div id="console-timing" class="console-timing" hidden>
+          <strong></strong><span></span><small></small>
+        </div>
         <div id="console-study-plan"></div>
         <div id="console-tasks"><p class="small muted">正在读取…</p></div>
         <details><summary>可操作的功能</summary><div id="console-catalog"></div></details>
@@ -117,6 +126,20 @@ async function viewConsole(){
     try { sessionStorage.setItem(draftKey, input.value); }
     catch { sessionStorage.removeItem(draftKey); }
   };
+  function updateClock(clock){
+    const el=$('#console-timing',host), turn=turns.at(-1);
+    el.hidden=!(turn?.status==='running' && Number.isFinite(clock?.seconds));
+    if(el.hidden) return;
+    const waiting=turn.actions?.some(a=>a.kind==='question' && a.status==='pending');
+    const quiet=!waiting && clock.quiet>=120 && turn.phase!=='saving';
+    el.classList.toggle('quiet',quiet);
+    $('strong',el).textContent='本轮已用 '+consoleTime(clock.seconds);
+    $('span',el).textContent='工具调用 '+(clock.calls||0)+' 次 · '+
+      (waiting?'等待回答':clock.quiet<3?'刚有更新':consoleTime(clock.quiet)+'前有更新');
+    $('small',el).textContent=waiting?'请先回答或跳过对话中的问题。':quiet?
+      '暂未收到新进度，长段生成仍可能在继续。请勿重复发送。停止后，已提交的内容会保留。':
+      (turn.activities?.at(-1) || CONSOLE_PHASES[turn.phase] || CONSOLE_PHASES.model);
+  }
   function buttons(message){
     send.disabled = busy || pending || (!ready && !studyIntent(input.value));
     stop.hidden = !busy || turns.at(-1)?.phase === 'saving';
@@ -152,6 +175,7 @@ async function viewConsole(){
         <div class="console-reply-head"><strong>${turn.actions.some(a=>a.target==='study_schedule')?'学习助手':esc(turn.model||'DeepSeek')}</strong><span class="small muted">${esc(CONSOLE_STATES[turn.status] || turn.status)}</span></div>
         ${turn.answer ? `<div class="console-reply-text">${consoleMarkdown(turn.answer)}</div>` : ''}
         ${turn.error ? `<p class="console-error">${esc(turn.error)}</p>` : ''}
+        ${turn.status!=='running' && turn.clock?.seconds>0 ? '<div class="small muted">本轮用时 '+consoleTime(turn.clock.seconds)+' · 工具调用 '+(Number(turn.clock.calls)||0)+' 次</div>' : ''}
         ${consoleUsage(turn.usage)}
         ${turn.thinking?.length ? `<details class="console-trace"><summary>模型思考</summary>
           ${turn.thinking.map(block=>`<details><summary>${esc(block.role)}</summary><p class="console-thinking">${esc(block.text)}</p></details>`).join('')}</details>` : ''}
@@ -223,6 +247,7 @@ async function viewConsole(){
       if (!data.unchanged) turns = data.turns || [];
       restored = true;
       busy = turns.at(-1)?.status === 'running';
+      updateClock(data.clock);
       buttons(data.reason || undefined);
       draw();
     } catch(e){
@@ -256,8 +281,11 @@ async function viewConsole(){
     thread = '';
     threadRevision = '';
     turns = [];
+    updateClock(null);
     restored = true;
     sessionStorage.removeItem(key);
+    attachments=[];
+    paintAttached();
     draw();
     poll();
     safeFocus(input);
@@ -348,11 +376,36 @@ async function viewConsole(){
         return;
       }
       const docs = {materials:'', upload:'#im-sub', data_delete:'#raw-delete-selected', bank:'', bank_clear:'#qb-clear-questions'};
-      const terms = {term_edit:'#term-add', knowledge_links:'#mm-doc'};
+      const terms = {term_edit:'#term-unfold', knowledge_links:'#mm-doc'};
       if (Object.hasOwn(docs, target) || Object.hasOwn(terms, target)){
         const isDocs = Object.hasOwn(docs, target);
         if (isDocs) DOCS_TAB = ['bank', 'bank_clear'].includes(target) ? 'bank' : 'main';
-        await go(isDocs ? 'docs' : 'kps');
+        if (!isDocs) MINDMAP.mode='courseware';
+        const destination=isDocs ? 'docs' : 'kps';
+        const start=go(destination), epoch=navigationEpoch;
+        await start;
+        if (!activeView(destination,epoch)) return;
+        if (target==='term_edit'){
+          const legacy=$('#term-add'), unfold=$('#term-unfold');
+          if (legacy && !legacy.disabled) return legacy.click();
+          if (unfold && !unfold.disabled && unfold.getAttribute('aria-expanded')!=='true') unfold.click();
+          ($('#term-doc')||$('#term-box'))?.scrollIntoView({block:'center'});
+          if (unfold && !unfold.disabled) safeFocus(unfold);
+          return;
+        }
+        if (target==='knowledge_links'){
+          const choose=$('#coach-find-links'), toggle=$('#coach-map-toggle');
+          if (choose){
+            choose.hidden=false;
+            if (toggle && !toggle.disabled && toggle.getAttribute('aria-expanded')!=='true') toggle.click();
+            choose.scrollIntoView({block:'center'});
+            const first=$('#coach-map-tree [data-coach-section]');
+            if(first)safeFocus(first);
+            return;
+          }
+          if (!$('#mm-doc')) {$('#mm-box')?.scrollIntoView({block:'center'});return;}
+          toast('选择课件和知识点后，点击窗口内的“知识联系”。');
+        }
         const selector = isDocs ? docs[target] : terms[target];
         if (selector){
           const control = $(selector);
@@ -425,26 +478,61 @@ async function viewConsole(){
     event.preventDefault();
     uploadMaterials(Array.from(event.dataTransfer.files));
   };
+  function paintAttached(note=''){
+    const box = $('#console-attachments',host);
+    box.replaceChildren();
+    if(note) box.append(document.createTextNode(note));
+    if(!attachments.length) return;
+    const list=document.createElement('div');
+    list.className='console-upload-items';
+    attachments.forEach((relative,i)=>{
+      const label=document.createElement('span'), remove=document.createElement('button');
+      label.textContent=relative;
+      remove.type='button'; remove.className='text-btn';
+      remove.textContent='移出本轮';remove.title='只取消本次附带，资料库保留原件';
+      remove.setAttribute('aria-label','本次不附带 '+relative+'，保留已上传原件');
+      remove.onclick=()=>{if(!pending && !busy){attachments.splice(i,1);paintAttached('已移出本轮，资料库保留原件。');}};
+      label.append(remove); list.append(label);
+    });
+    box.append(list);
+  }
   async function uploadMaterials(files){
     if (!desk || !files.length || busy || pending) return;
-    if (attachments.length + files.length > 15) return toast('一条指令最多附带 15 个资料文件。');
+    if (attachments.length + files.length > 15){
+      chooser.value='';
+      return toast('一条指令最多附带 15 个资料文件。');
+    }
     const category = !chosenFolder && files.every(file=>/\.pptx?$/i.test(file.name)) ? '课件' : folder.value;
+    const failed=[];
+    let saved=0;
     pending=true;
     buttons('正在上传资料…');
     try {
-      const body = new FormData();
-      body.append('folder',category);
-      for (const file of files) body.append('file',file);
-      const result = await api('/api/upload?'+query({}),{method:'POST',body});
+      for(const [i,file] of files.entries()){
+        if(!current()) return;
+        const progress=n=>{
+          if(current()) $('#console-attachments',host).textContent=
+            '正在保存到'+category+' · '+(i+1)+' / '+files.length+' · '+file.name+' · '+Math.min(100,Math.floor(100*n/Math.max(file.size,1)))+'%';
+        };
+        progress(0);
+        try{
+          if(!file.size) throw new Error('文件为空');
+          const data=await sendDroppedFile(file,subject,category,progress);
+          saved++;
+          if(!attachments.includes(data.rel)) attachments.push(data.rel);
+        }catch(e){failed.push(file.name+'（'+e.message+'）');}
+      }
       if(!current()) return;
-      attachments=[...new Set([...attachments,...result.saved.map(item=>item.rel)])];
-      $('#console-attachments',host).textContent = attachments.map(file=>file.split(/[\\/]/).at(-1)).join('、');
-      if (category==='教材' && !input.value.trim()){
-        input.value = '请把本轮上传的教材分章并入库。';
-        pending=false;
-        if(ready) await sendPrompt(input.value);
-      } else safeFocus(input);
-    } catch(e){ if(current()) toast(e.message); }
+      const note='本批保存 '+saved+' / '+files.length+' 份。'+(failed.length?'未保存 '+failed.join('、')+'。':'')+
+        (attachments.length?'附件仅用于本轮，移出不删除原件。':'');
+      paintAttached(note);
+      if (category==='教材' && !input.value.trim() && saved && !failed.length &&
+          attachments.every(path=>path.startsWith('教材/'))){
+        input.value='请把本轮上传的教材分章并入库。';
+        input.oninput();
+      }
+      safeFocus(input);
+    } catch(e){ if(current()) paintAttached(e.message); }
     finally { pending=false; chooser.value=''; if(current()) buttons(); }
   }
   buttons();
@@ -455,6 +543,9 @@ async function viewConsole(){
     emptyLibrary=desk&&!data.chapters.length;
     $('#console-attach',host).hidden=!desk;
     folder.hidden=!desk;
+    for(const name of data.exam_folders||[]){
+      folder.append(new Option('考试资料 / '+name,'考试资料/'+name));
+    }
     paintKey='';
     draw();
   }).catch(e=>{if(current()) toast(e.message);})]);

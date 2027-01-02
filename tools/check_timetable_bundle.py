@@ -60,6 +60,30 @@ def check(home):
     assert timetable.commit_import(again["id"])["added"] == 0
     assert before and before == timetable.lessons()["lessons"]
     print("Overview, offline bridge and duplicate check passed.")
+    from core.console_dashboard import DashboardConsole
+    handler=DashboardConsole({"timetable":timetable})
+    def add(title,day):
+        return timetable.change(dict(weekday=day,title=title,start_period=1,end_period=2),"save")["lesson"]
+    row=add("课堂训练",1)
+    def allow(text):
+        try:
+            handler._authorize_deletion("delete_lesson",row,{"prompt":text})
+        except ValueError:
+            return False
+        return True
+    assert allow("请把课程表里的课堂训练删掉。")
+    assert allow("删除课程 课堂训练")
+    assert allow("删除周一的课堂训练")
+    for text in ("只看课表，不要删除任何课程","上周上哪门课","删除课程 分析化学","删除周三的课堂训练",
+                 "删除课程 课堂训练拓展","删除课程 课堂训练的笔记","是否删除这门课程？","删除课程 课堂训练，先别动"):
+        assert not allow(text),text
+    add("课堂训练",2)
+    assert not allow("删除课程 课堂训练")
+    by_id=f"删除课程编号 {row['id']}"
+    assert allow(by_id)
+    timetable.change(dict(id=row["id"],revision=row["revision"],weekday=3),"save")
+    assert not allow(by_id)
+    print("OK console delete scope, homonyms, negations, exact IDs and stale versions")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import PurePosixPath
 from uuid import uuid4
 
-from core import db, study_coach
+from core import db, study_coach, review_scope
 
 _TABLE = """CREATE TABLE IF NOT EXISTS review_selftest_attempts (
     id TEXT PRIMARY KEY,
@@ -22,6 +22,7 @@ _TABLE = """CREATE TABLE IF NOT EXISTS review_selftest_attempts (
     answers TEXT NOT NULL DEFAULT '{}',
     marks TEXT NOT NULL DEFAULT '[]',
     weak_points TEXT NOT NULL DEFAULT '[]',
+    review_scope TEXT NOT NULL DEFAULT '{}',
     score INTEGER,
     error TEXT NOT NULL DEFAULT ''
 )"""
@@ -45,6 +46,14 @@ def _normalize_path(value):
 
 def _course_id(path):
     return "review-" + db.sha256_text(path)[:32]
+
+
+def _page(value, default=0):
+    try:
+        page = int(value)
+        return page if page > 0 else default
+    except (ValueError, TypeError, OverflowError):
+        return default
 
 
 def _courses(conn):
@@ -80,7 +89,8 @@ def _courses(conn):
             WHERE kind='lecture' ORDER BY updated_at DESC,chapter"""
         )
         for row in rows:
-            sections = [section for section in json.loads(row["payload"])
+            payload = json.loads(row["payload"])
+            sections = [section for section in payload
                         if section.get("section_kind") not in ("terms", "exam", "memory")
                         and str(section.get("body") or "").strip()]
             deck_files = set()
@@ -89,8 +99,20 @@ def _courses(conn):
                 if file:
                     normalized = _normalize_path(file)
                     deck_files.add(variants.get(normalized, normalized))
+            cited = {}
+            for item in payload:
+                if item.get("section_kind") not in ("memory", "exam"):
+                    continue
+                scope = item.get("scope")
+                if not scope and len(deck_files) == 1:
+                    scope = next(iter(deck_files))
+                if not isinstance(scope, str) or not scope:
+                    continue
+                scope = _normalize_path(scope)
+                cited.setdefault(variants.get(scope, scope), set()).update(review_scope.cited_pages(item.get("body")))
             for section in sections:
-                file = (section.get("slide") or {}).get("file")
+                slide = section.get("slide") or {}
+                file = slide.get("file")
                 if file:
                     normalized = _normalize_path(file)
                     path = variants.get(normalized, normalized)
@@ -118,9 +140,16 @@ def _courses(conn):
                     course["chapter"] = row["chapter"]
                     course["document_id"] = row["document_id"]
                 point_id = study_coach.point_id(section)
+                outline = section.get("outline") or []
+                start = _page(slide.get("start"))
                 course["points"].setdefault(point_id, {
                     "point_id": point_id, "title": section["title"], "chapter": row["chapter"],
                     "document_id": row["document_id"], "body": section["body"],
+                    "source_file": _normalize_path(file) if file else "",
+                    "source_version": str(slide.get("version") or ""),
+                    "slide_start": start, "slide_end": _page(slide.get("end"), start),
+                    "topic": str(outline[1]) if isinstance(outline, list) and len(outline) > 1 else "",
+                    "summary_cited": start > 0 and start in cited.get(path, ()),
                 })
     for alias, path in variants.items():
         if path in courses:
@@ -146,7 +175,7 @@ def overview(conn):
         if _has_attempts(conn):
             latest = conn.execute(
                 """SELECT score FROM review_selftest_attempts
-                WHERE course_id=? AND status='done' ORDER BY completed_at DESC,rowid DESC LIMIT 1""",
+                WHERE course_id=? AND status='done' AND score IS NOT NULL ORDER BY completed_at DESC,rowid DESC LIMIT 1""",
                 (course["id"],)).fetchone()
         result.append({"doc_id": course["document_id"], "title": course["title"],
                        "n_kps": course["point_count"],
@@ -188,7 +217,7 @@ def _history(conn, course_id):
 
 def _weak_memory(history, points):
     memory = {}
-    for row in history[:3]:
+    for row in [r for r in history if r.get("score",0) is not None][:3]:
         for weak in row["weak_points"]:
             point_id = weak["point_id"]
             if point_id not in points:
@@ -201,16 +230,32 @@ def _weak_memory(history, points):
     return list(memory.values())
 
 
+_RUBRIC = re.compile(
+    r"[；;。\n]\s*(?=(?:判分标准|评分标准|判定标准|评分口径|给分标准|评分要点|批改标准|允许|同义|可答|也可答|接受|答[“‘「『\"'为出成])"
+    r"|(?:.{1,80}(?:均可|亦可|也可|算对|给分|可得分)))"
+)
+
+
+def _answer_parts(answer):
+    """Keep the grading rubric for the reviewer, separate from the displayed answer."""
+    if not isinstance(answer, str):
+        return answer, ""
+    parts = _RUBRIC.split(answer.strip(), maxsplit=1)
+    return (parts[0], parts[1]) if len(parts) > 1 and parts[0] else (answer.strip(), "")
+
+
 def _public_attempt(row):
     if row is None:
         return None
     result = {key: row[key] for key in ("id", "status", "error", "created_at", "completed_at", "score")}
     result["questions"] = [
-        {key: item[key] for key in ("id", "point_id", "prompt")}
+        {"id":item["id"], "point_id":item["point_id"], "prompt":review_scope.display_prompt(item)}
         for item in json.loads(row["questions"])
     ]
+    result["scope"] = json.loads(row["review_scope"]) if "review_scope" in row.keys() else {}
     result["answers"] = json.loads(row["answers"])
-    result["marks"] = json.loads(row["marks"])
+    result["marks"] = [dict(mark, answer=_answer_parts(mark.get("answer", ""))[0])
+                       for mark in json.loads(row["marks"])]
     result["weak_points"] = json.loads(row["weak_points"])
     return result
 
@@ -222,9 +267,12 @@ def state(conn, course_id):
         """SELECT * FROM review_selftest_attempts WHERE course_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 1""", (course_id,)
     ).fetchone() if _has_attempts(conn) else None
+    attempt = _public_attempt(latest)
+    frozen = attempt and attempt.get("scope") and attempt["status"] in (
+        "generating", "ready", "grading", "grading_failed")
     return {
-        "course": _course_view(course), "attempt": _public_attempt(latest),
-        "history": history,
+        "course": _course_view(course), "attempt": attempt, "history": history,
+        "scope": attempt["scope"] if frozen else review_scope.candidates(course)[1],
     }
 
 
@@ -253,16 +301,17 @@ def mistakes(conn):
     )
     for row in rows:
         wrong = {mark["question_id"]: mark for mark in json.loads(row["marks"])
-                 if mark.get("correct") is False}
+                 if mark.get("correct") is False and not mark.get("excluded")}
         if not wrong:
             continue
-        points = {point["point_id"]: point for point in json.loads(row["points"])}
+        points = {point["point_id"]: {field: point[field] for field in _POINT_FIELDS}
+                  for point in json.loads(row["points"])}
         answers = json.loads(row["answers"])
         for question in json.loads(row["questions"]):
             mark = wrong.get(question["id"])
             if mark is None:
                 continue
-            prompt = question["prompt"].strip().replace("\r\n", "\n")
+            prompt = review_scope.display_prompt(question).strip().replace("\r\n", "\n")
             point_id = question["point_id"]
             questions = grouped.setdefault(row["course_id"], {})
             item = questions.setdefault((point_id, prompt), {
@@ -272,7 +321,7 @@ def mistakes(conn):
                 "attempt_id": row["id"],
                 "completed_at": row["completed_at"],
                 "user_answer": answers.get(question["id"], ""),
-                "correct_answer": mark.get("answer", question.get("answer", "")),
+                "correct_answer": _answer_parts(mark.get("answer", question.get("answer", "")))[0],
                 "note": mark.get("note", ""),
             })
 
@@ -307,30 +356,51 @@ def _require_status(row, statuses):
         raise ValueError("这次自测的状态已更新，请刷新后继续。")
 
 
-def begin_generation(conn, course_id):
+def begin_generation(conn, course_id, *, limit=review_scope.DEFAULT_LIMIT):
     course = _course(conn, course_id)
-    points = list(course["points"].values())
-    if not points:
+    if not course["points"]:
         raise ValueError("这份课件还没有可测试的精讲知识点。")
     memory = _weak_memory(_history(conn, course_id), course["points"])
+    recent = {}
+    if _has_attempts(conn):
+        rows = conn.execute(
+            """SELECT points,questions,marks FROM review_selftest_attempts WHERE course_id=? AND status='done' AND score IS NOT NULL
+               ORDER BY completed_at DESC,rowid DESC LIMIT 3""", (course_id,))
+        for weight, row in zip((5, 3, 1), rows):
+            excluded = {m["question_id"] for m in json.loads(row["marks"]) if m.get("excluded")}
+            usable = {q["point_id"] for q in json.loads(row["questions"]) if q["id"] not in excluded}
+            for point in json.loads(row["points"]):
+                if not excluded or point["point_id"] in usable:
+                    recent.setdefault(point["point_id"], weight)
+    points, scope = review_scope.select(course, memory, recent, limit=limit)
+    if not points:
+        raise ValueError("当前精讲未找到可独立作答的知识点。请先补充有概念、条件或解法的精讲。")
+    selected_ids = {point["point_id"] for point in points}
+    memory = [p for p in memory if p["point_id"] in selected_ids]
     attempt_id = uuid4().hex
     try:
         with conn:
             conn.execute(_TABLE)
+            if "review_scope" not in {r[1] for r in conn.execute("PRAGMA table_info(review_selftest_attempts)")}:
+                conn.execute("ALTER TABLE review_selftest_attempts ADD COLUMN review_scope TEXT NOT NULL DEFAULT '{}'")
             conn.execute(_INDEX)
             conn.execute(_ACTIVE)
             conn.execute(
-                """INSERT INTO review_selftest_attempts(id,course_id,status,created_at,points)
-                VALUES(?,?,'generating',?,?)""", (
+                """INSERT INTO review_selftest_attempts(id,course_id,status,created_at,points,review_scope)
+                VALUES(?,?,'generating',?,?,?)""", (
                     attempt_id, course_id, db.now(),
-                    _json([{key: point[key] for key in _POINT_FIELDS} for point in points]),
+                    _json([{key: point[key] for key in (*_POINT_FIELDS, "review_mode", "evidence_only", "claim_hashes",
+                                                       "required_term", "question_focus", "cause_term")
+                            if key in point} for point in points]),
+                    _json(scope),
                 )
             )
     except sqlite3.IntegrityError as exc:
         if "review_selftest_attempts.course_id" in str(exc):
             raise ValueError("这份课件已有未完成的自测，请先完成当前测试。") from exc
         raise
-    return {"id": attempt_id, "course": _course_view(course), "points": points, "weak_points": memory}
+    return {"id": attempt_id, "course": _course_view(course), "points": points,
+            "weak_points": memory, "scope": scope}
 
 
 def _text(value, limit, label, *, optional=False):
@@ -343,10 +413,11 @@ def _text(value, limit, label, *, optional=False):
 
 
 def check_generation(points, questions):
-    """Validate one fill-in blank per question and coverage of every point."""
-    point_ids = {point["point_id"] for point in points}
+    """Validate one blank per question and coverage of this attempt's frozen selection."""
+    point_map = {point["point_id"]: point for point in points}
+    point_ids = set(point_map)
     if not points or not isinstance(questions, list) or not questions:
-        raise ValueError("请提交覆盖全部知识点的填空题。")
+        raise ValueError("请提交覆盖本次入选知识点的填空题。")
     covered, seen, validated = set(), set(), []
     for idx, row in enumerate(questions, 1):
         if not isinstance(row, dict) or not isinstance(row.get("point_id"), str) or row["point_id"] not in point_ids:
@@ -359,10 +430,23 @@ def check_generation(points, questions):
             raise ValueError(f"第 {idx} 题的空位须放在普通正文中，便于填写。")
         if prompt in seen:
             raise ValueError(f"第 {idx} 题与已提交的题干重复，请换一个填空。")
-        answer = _text(row.get("answer"), 1500, f"第 {idx} 题的参考答案")
+        answer, rubric = _answer_parts(_text(row.get("answer"), 1500, f"第 {idx} 题的参考答案"))
+        point = point_map[row["point_id"]]
+        if point.get("review_mode") and row["point_id"] in covered:
+            raise ValueError(f"第 {idx} 题重复覆盖同一知识点，每个入选点限一题。")
+        try:
+            kind = row.get("answer_kind", "")
+            if not isinstance(kind,str) or (kind and kind not in review_scope.ANSWER_KINDS):
+                raise ValueError("请仅从 answer_kind 提供的范围里选择一项，已明确时可省略。")
+            if point.get("review_mode"):
+                kind = review_scope.answer_scope(prompt, answer, kind)
+            review_scope.check_item(point, prompt, answer, answer_kind=kind)
+        except ValueError as error:
+            raise ValueError(f"第 {idx} 题（{point['title'][:50]}）{error}") from error
         covered.add(row["point_id"])
         seen.add(prompt)
-        validated.append({"id": f"q{idx}", "point_id": row["point_id"], "prompt": prompt, "answer": answer})
+        validated.append({"id": f"q{idx}", "point_id": row["point_id"], "prompt": prompt, "answer": answer,
+                          **({"answer_kind":kind} if kind else {}), **({"rubric": rubric} if rubric else {})})
     missing = point_ids - covered
     if missing:
         sample = "、".join(point["title"] for point in points if point["point_id"] in missing)
@@ -370,14 +454,25 @@ def check_generation(points, questions):
     return validated
 
 
-def complete_generation(conn, attempt_id, questions):
+def complete_generation(conn, attempt_id, questions, *, skipped=()):
     row = _find_attempt(conn, attempt_id)
     _require_status(row, ("generating",))
-    validated = check_generation(json.loads(row["points"]), questions)
+    points = json.loads(row["points"])
+    used = [point for point in points if point["point_id"] not in skipped]
+    validated = check_generation(used, questions)
+    params = [_json(validated)]
+    extra = ""
+    if skipped:
+        scope = json.loads(row["review_scope"])
+        scope.update(quality_skipped=len(points) - len(used), selected=len(used),
+                     method_selected=sum(p.get("review_mode") == "method" for p in used))
+        # Never count a rejected question as coverage when scheduling the next round.
+        extra = ",points=?,review_scope=?"
+        params.extend([_json(used), _json(scope)])
     with conn:
         changed = conn.execute(
-            "UPDATE review_selftest_attempts SET status='ready',questions=? WHERE id=? AND status='generating'",
-            (_json(validated), attempt_id),
+            "UPDATE review_selftest_attempts SET status='ready',questions=?" + extra +
+            " WHERE id=? AND status='generating'", (*params, attempt_id),
         ).rowcount
         if not changed:
             raise ValueError("这份自测题已处理。")
@@ -440,23 +535,64 @@ def check_grading(questions, answers, marks):
     return validated
 
 
+def _score_marks(row, questions, marks):
+    points = {item["point_id"]: item for item in json.loads(row["points"])}
+    keyed = {m["question_id"]:m for m in marks}
+    if len(keyed)!=len(questions) or any(q["id"] not in keyed for q in questions):
+        raise ValueError("本次答卷的批改记录不完整。")
+    weak, counted, correct = {}, 0, 0
+    for question in questions:
+        mark = keyed[question["id"]]
+        if mark.get("excluded"):
+            continue
+        counted += 1
+        if mark["correct"]:
+            correct += 1
+        else:
+            point_id = question["point_id"]
+            fields = {key: points[point_id][key] for key in _POINT_FIELDS}
+            weak.setdefault(point_id, {**fields, "note": mark["note"][:100], "count": 1})
+    return (int(100 * correct / counted + .5) if counted else None), list(weak.values())
+
+
+def change_scoring(conn, course_id, attempt_id, question_id, excluded):
+    """Reversible exception on the selected, completed test. Never write a new grade."""
+    if (not all(isinstance(k,str) and k for k in (course_id, attempt_id, question_id))
+            or type(excluded) is not bool or not _has_attempts(conn)):
+        raise ValueError("请从已批改的试卷选择一道题。")
+    with conn:
+        row = _find_attempt(conn, attempt_id)
+        if row["course_id"]!=course_id or row["status"]!="done":
+            raise ValueError("请打开这份课件的已批改试卷。")
+        questions = json.loads(row["questions"])
+        marks = json.loads(row["marks"])
+        entry = next((m for m in marks if m["question_id"]==question_id),None)
+        if entry is None:
+            raise ValueError("答卷中没有这道题。")
+        if excluded:
+            entry["excluded"] = True
+        else:
+            entry.pop("excluded",None)
+        score, weak = _score_marks(row,questions,marks)
+        if not conn.execute(
+                """UPDATE review_selftest_attempts SET marks=?,weak_points=?,score=?
+                   WHERE course_id=? AND id=? AND marks=? AND status='done'""",
+                (_json(marks),_json(weak),score,course_id,attempt_id,row["marks"])).rowcount:
+            raise ValueError("这份答卷已发生变化，请重新打开。")
+    return completed_attempt(conn,course_id,attempt_id)
+
+
 def complete_grading(conn, attempt_id, marks):
     row = _find_attempt(conn, attempt_id)
     _require_status(row, ("grading",))
     questions = json.loads(row["questions"])
     validated = check_grading(questions, json.loads(row["answers"]), marks)
-    points = {item["point_id"]: item for item in json.loads(row["points"])}
-    weak = {}
-    for question, mark in zip(questions, validated):
-        if not mark["correct"]:
-            point_id = question["point_id"]
-            weak.setdefault(point_id, {**points[point_id], "note": mark["note"][:100], "count": 1})
-    score = int(100 * sum(mark["correct"] for mark in validated) / len(validated) + 0.5)
+    score, weak = _score_marks(row, questions, validated)
     with conn:
         changed = conn.execute(
             """UPDATE review_selftest_attempts SET status='done',marks=?,weak_points=?,score=?,completed_at=?
             WHERE id=? AND status='grading'""",
-            (_json(validated), _json(list(weak.values())), score, db.now(), attempt_id),
+            (_json(validated), _json(weak), score, db.now(), attempt_id),
         ).rowcount
         if not changed:
             raise ValueError("这份答卷已处理。")

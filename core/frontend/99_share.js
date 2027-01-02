@@ -129,9 +129,10 @@ async function openShareExport(subject){
           <input type="checkbox" data-share-note="${esc(note)}"><span>${esc(note)}</span></label>`).join('')}` : ''}
         ${nonempty ? '' : '<div class="empty">这个学科还没有可分享的内容。</div>'}
       </div></div>
-    <div class="row share-options"><label><input type="checkbox" id="share-orig" checked> 包含原文件</label>
+    <div class="row share-options"><label><input type="checkbox" id="share-orig"> 包含原文件</label>
       <label><input type="checkbox" id="share-pages"> 包含已有页图</label>
       ${notes.length ? `<label id="share-notes-option" hidden><input type="checkbox" id="share-notes"> 包含我的笔记（${notes.length} 篇）</label>` : ''}</div>
+    <div class="sub" id="share-sources"></div>
     <div class="sub" id="share-selected" aria-live="polite"></div>
     <div class="row share-options"><button type="button" class="act" id="share-submit">开始导出</button>
       <button type="button" class="ghost" onclick="closeModal()">取消</button>
@@ -139,6 +140,7 @@ async function openShareExport(subject){
   const scope = () => $('input[name="share-scope"]:checked', body).value;
   const button = $('#share-submit', body);
   const original = $('#share-orig', body), pages = $('#share-pages', body);
+  let includeOriginal = null, includePages = false;
   const withNotes = $('#share-notes', body);
   const updateChildSummary = (docId, selected) => {
     const toggle = $(`[data-share-children="${docId}"]`, body);
@@ -151,6 +153,13 @@ async function openShareExport(subject){
     $('#share-whole', body).hidden = !whole;
     if (withNotes) $('#share-notes-option', body).hidden = !whole;
     original.disabled = pages.disabled = !whole && !records.docs.size;
+    const fullLecture = !whole && docs.some(doc=>records.docs.has(doc.id) && doc.has_coach_sources);
+    original.checked = !original.disabled && (includeOriginal ?? !fullLecture);
+    pages.checked = !pages.disabled && includePages;
+    const hints = [];
+    if (!whole && children) hints.push('单选题目或知识点保留所选内容与出处，不附来源原文块或检索向量。若另选整份资料或「只分享原文件」，会包含所选整份内容。');
+    if (fullLecture) hints.push('完整精讲勾选「包含原文件」后，可能附带其引用的整份课件和资料。');
+    $('#share-sources', body).textContent = hints.join(' ');
     $('#share-selected', body).textContent = whole ? '' : `已选 ${records.docs.size} 份完整资料、${children} 个子内容、${records.points.size} 个独立知识点、${records.files.size} 份原文件、${records.notes.size} 篇笔记`;
     button.disabled = whole ? !(docs.length || points.length || files.length && original.checked || withNotes?.checked)
       : !(records.docs.size || children || records.points.size || records.files.size || records.notes.size);
@@ -170,10 +179,11 @@ async function openShareExport(subject){
     }
   }
   body.querySelectorAll('input[name="share-scope"]').forEach(radio => radio.onchange = () => {
-    pages.checked = scope() === 'subject';
+    includePages = scope() === 'subject';
     update();
   });
-  original.onchange = update;
+  original.onchange = () => { includeOriginal = original.checked; update(); };
+  pages.onchange = () => { includePages = pages.checked; update(); };
   if (withNotes) withNotes.onchange = update;
   const finder = $('#share-find', body);
   if (finder) finder.onsubmit = async event => {
@@ -259,7 +269,8 @@ async function openShareExport(subject){
   button.onclick = async () => {
     if (SUBJ.cur !== subject) return toast('学科已切换，请重新选择导出内容。');
     const mode = scope();
-    const request = {scope:mode, expected_subject:subject, with_original:original.checked, with_pages:pages.checked,
+    const request = {scope:mode, expected_subject:subject, with_original:!original.disabled && original.checked,
+      with_pages:!pages.disabled && pages.checked,
       with_notes:mode === 'subject' && !!withNotes?.checked, documents:[], points:[], raw_files:[], notes:[]};
     if (mode === 'selection'){
       request.documents = [...records.docs].map(doc_id => ({doc_id}));
@@ -269,7 +280,10 @@ async function openShareExport(subject){
       for (const [doc_id, selected] of records.children){
         if (!records.docs.has(doc_id) && selected.size) request.documents.push({doc_id, children:[...selected]});
       }
-      if (request.documents.length === 1 && !request.points.length && !request.raw_files.length && !request.notes.length){
+      // A complete lecture with its raw sources needs a collection, even when it
+      // is the only document. Single child exports keep the minimal ZIP format.
+      const wantsSources = request.with_original && docs.some(doc=>records.docs.has(doc.id) && doc.has_coach_sources);
+      if (!wantsSources && request.documents.length === 1 && !request.points.length && !request.raw_files.length && !request.notes.length){
         Object.assign(request, request.documents[0], {scope:'document', minimize_context:!!request.documents[0].children});
       }
     }
@@ -374,7 +388,9 @@ async function shareInspectUpload(upload, subject, body){
 
 function shareContentResult(report){
   if (!report) return '';
-  return `<div class="sub">归位 ${report.success} 项 · 跳过 ${report.skipped} 项 · 待归类 ${report.unclassified} 项</div>
+  const places = Object.entries(report.locations || {}).filter(([,n])=>Number.isSafeInteger(n) && n>0);
+  return `<div class="sub">子内容归位 ${Number(report.success)||0} 项 · 跳过 ${Number(report.skipped)||0} 项 · 待归类 ${Number(report.unclassified)||0} 项</div>
+    ${places.length?'<div class="sub share-destinations">'+places.map(([label,n])=>esc(label)+' '+n+' 项').join(' · ')+'</div>':''}
     ${report.issues?.length ? `<details><summary>查看处理明细</summary><ul>${report.issues.map(issue =>
       `<li>${esc(issue.title)} · ${esc(issue.reason)}</li>`).join('')}</ul></details>` : ''}`;
 }
@@ -385,6 +401,7 @@ function shareImportResult(result, retry){
   const title = result.status === 'partial' ? '部分内容已导入' : result.status === 'skipped' ? '已跳过重复资料' : '分享包已导入';
   modal(`<h2>${title}</h2><p>${esc(result.title || '')}</p>
     ${result.collection ? `<div class="sub">成功 ${counts.imported} 项 · 跳过 ${counts.skipped} 项 · 失败 ${counts.failed} 项</div>
+      ${shareContentResult(result.content_report)}
       <div class="sub">独立知识点已处理 ${points.imported || 0} 项 · 跳过 ${points.skipped || 0} 项 · 待关联出处 ${points.pending_sources || 0} 项</div>
       <details ${counts.failed ? 'open' : ''}><summary>查看逐项导入结果</summary><ul>${result.results.map(item =>
         `<li>${esc(item.title)} · ${item.status === 'failed' ? esc(item.error) : item.status === 'skipped' ? '跳过' : '已导入'}${shareContentResult(item.content_report)}</li>`).join('')}</ul></details>`

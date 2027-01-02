@@ -20,6 +20,11 @@ Protocol.prototype._setupTimeout = function (id, timeout, ...rest) {
 const mcp = new URL(process.env.STUDY_CONSOLE_MCP_URL);
 const worker = new URL('worker', mcp);
 const dispatcher = new Agent({headersTimeout: 0, bodyTimeout: 0});
+// Undici's default 10 s TCP/TLS connection timer can terminate an entire
+// study session before response/stream limits take effect. This is only
+// for the configured relay. Preserve an explicit transport and cancellation,
+// never redirect or replay a model request that might have been received.
+const relayTransport = new Agent({connectTimeout: 45000});
 const fetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const url = new URL(input?.url ?? input);
@@ -38,7 +43,11 @@ globalThis.fetch = (input, init) => {
       delete payload.max_output_tokens;
       opts.body=JSON.stringify(payload);
     }
-    return fetch(input,opts);
+    // Use the same undici package for both fetch and its dispatcher. Node's
+    // built-in fetch may use another major version. An SDK-owned Request or
+    // dispatcher keeps its own transport.
+    if (opts.dispatcher || (typeof input !== 'string' && !(input instanceof URL))) return fetch(input,opts);
+    return localFetch(input,{...opts,dispatcher:relayTransport});
   }
   return fetch(input,init);
 };

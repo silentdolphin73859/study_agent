@@ -5,7 +5,7 @@ from threading import Lock
 _INIT_LOCK = Lock()
 
 
-def rapid_reader(*, detect):
+def rapid_reader(*, detect=None):
     from rapidocr_onnxruntime import RapidOCR, utils
 
     # RapidOCR 1.2.3 constructs ONNX sessions without a thread limit.
@@ -21,6 +21,10 @@ def rapid_reader(*, detect):
 
         utils.SessionOptions = bounded_options
         try:
+            # For the default reader match extract._get_ocr() exactly. The
+            # table and margin readers still opt into their original tuning.
+            if detect is None:
+                return RapidOCR()
             return RapidOCR(use_angle_cls=False, use_text_det=detect, text_score=0.35,
                             width_height_ratio=-1)
         finally:

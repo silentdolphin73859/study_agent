@@ -87,13 +87,17 @@ function reviewTestQuestionInput(question, index, value){
   return row;
 }
 
+function reviewTestLabel(value){ return value==null ? '未计分' : reviewTestScore(value)+'%'; }
+
 function reviewTestResult(test){
+  const omitted=(test.marks || []).filter(m=>m.excluded).length;
   const marks = new Map((test.marks || []).map(mark=>[mark.question_id,mark]));
   const points = new Map((test.weak_points || []).map(point=>[point.point_id,point]));
-  return `<div class="rvt-result-score">${reviewTestScore(test.score)}<span>%</span></div>
-    <p class="rvt-muted">完成于 ${esc(reviewTestTime(test.completed_at))}</p>
+  return `<div class="rvt-result-score">${test.score==null?'未计分':reviewTestScore(test.score)+'<span>%</span>'}</div>
+    <p class="rvt-muted">完成于 ${esc(reviewTestTime(test.completed_at))} · ${test.questions.length} 题${omitted?' · 计分 '+(test.questions.length-omitted)+' 题':''}${test.scope?.eligible ? ' / 可考 '+esc(test.scope.eligible)+' 点' : ''}${test.scope?.quality_skipped ? ' · 另有 '+esc(test.scope.quality_skipped)+' 题未通过质量检查' : ''}${test.scope?.classroom ? ' · 参考课堂重点' : ''}</p>
     <p class="rvt-error" data-rvt-link-error role="status"></p>
     <h3>逐题批改</h3>
+    <p class="rvt-muted">有歧义的题可以不计分。原答和批改会保留，这道题不再计入错题、薄弱点或下次手机导出。</p>
     <ol class="rvt-result-details">${test.questions.map(question=>{
       const mark = marks.get(question.id);
       const point = mark?.correct === false ? points.get(question.point_id) : null;
@@ -102,10 +106,11 @@ function reviewTestResult(test){
         <div class="rvt-result-prompt">${mdToHtml(question.prompt.replace('____','＿＿＿＿'))}</div>
         <dl class="rvt-result-answers">
           <div><dt>你的答案</dt><dd>${esc(test.answers?.[question.id] || '未作答')}</dd></div>
-          <div><dt>正确答案</dt><dd>${mark?.answer ? mdToHtml(mark.answer) : '暂无参考答案'}</dd></div>
-          <div><dt>批改</dt><dd><strong class="${mark?.correct === false ? 'rvt-wrong' : 'rvt-correct'}">${status}</strong>
+          <div><dt>参考答案</dt><dd>${mark?.answer ? mdToHtml(mark.answer) : '暂无参考答案'}</dd></div>
+          <div><dt>批改</dt><dd><strong class="${mark?.excluded ? 'rvt-muted' : mark?.correct === false ? 'rvt-wrong' : 'rvt-correct'}">${mark?.excluded?'不计分 · 原判'+status:status}</strong>
             ${mark?.note ? `<p class="rvt-muted">${esc(mark.note)}</p>` : ''}</dd></div>
         </dl>
+        ${mark?`<div class="row"><button type="button" class="text-btn" data-rvt-exclusion="${esc(question.id)}" data-ignore="${mark.excluded?'no':'yes'}">${mark.excluded?'恢复计分':'题意有疑问，暂不计分'}</button><span class="rvt-error" role="alert"></span></div>`:''}
         ${point ? `<button type="button" class="text-btn rvt-point-link" data-rvt-point="${esc(point.point_id)}"
           data-chapter="${esc(point.chapter)}" data-document-id="${esc(point.document_id)}">复习知识点 · ${esc(point.title)}</button>` : ''}
       </li>`;
@@ -114,14 +119,14 @@ function reviewTestResult(test){
 
 function reviewTestTrendSvg(records){
   const positions = records.length === 1 ? [168] : records.length === 2 ? [28,308] : [28,168,308];
-  const points = records.map((row,i)=>[positions[i],112-reviewTestScore(row.score)*.94]);
+  const points = records.flatMap((row,i)=>row.score==null ? [] : [[positions[i],112-reviewTestScore(row.score)*.94]]);
   const path = points.map(([x,y])=>x+','+y).join(' ');
   const last = points.at(-1);
   return `<svg viewBox="0 0 336 126" class="rvt-trend" role="img" aria-label="${esc(records.map(row=>
-    reviewTestTime(row.completed_at,true)+' '+reviewTestScore(row.score)+'%').join('、'))}">
+    reviewTestTime(row.completed_at,true)+' '+reviewTestLabel(row.score)).join('、'))}">
     <g class="rvt-chart-grid"><path d="M28 18H308 M28 65H308 M28 112H308" /></g>
     <g class="rvt-chart-scale"><text x="0" y="21">100</text><text x="6" y="69">50</text><text x="12" y="116">0</text></g>
-    ${points.length>1 ? `<path class="rvt-chart-fill" d="M${points[0][0]} 112 L${path.replaceAll(' ',' L')} L${last[0]} 112 Z" />
+    ${points.length>1 && points.length===records.length ? `<path class="rvt-chart-fill" d="M${points[0][0]} 112 L${path.replaceAll(' ',' L')} L${last[0]} 112 Z" />
       <polyline class="rvt-chart-line" points="${path}" />` : ''}
     ${points.map(([x,y],i)=>`<circle class="rvt-chart-dot" cx="${x}" cy="${y}" r="${i===points.length-1 ? 5 : 4}" />`).join('')}
   </svg>`;
@@ -140,14 +145,14 @@ function mountReviewTestHistory(card, openAttempt){
     axis.innerHTML = visible.length ? `<div class="rvt-axis-marks" style="--rvt-points:${visible.length}">
       ${visible.map(row=>`<div class="rvt-stamp" data-rvt-stamp>
         <button class="rvt-stamp-btn" type="button" data-rvt-attempt="${esc(row.id)}" aria-haspopup="dialog"
-          aria-label="查看 ${esc(reviewTestTime(row.completed_at))} 的自测答卷，${reviewTestScore(row.score)}%">
-          <span class="rvt-tick"></span><b>${reviewTestScore(row.score)}%</b>
+          aria-label="查看 ${esc(reviewTestTime(row.completed_at))} 的自测答卷，${reviewTestLabel(row.score)}">
+          <span class="rvt-tick"></span><b>${reviewTestLabel(row.score)}</b>
           <time datetime="${new Date(Number(row.completed_at)*1000).toISOString()}">${esc(reviewTestTime(row.completed_at,true))}</time>
         </button>
         <div class="rvt-time-tip">
           <b>${esc(reviewTestTime(row.completed_at))}</b>
           ${row.weak_points?.length ? '<span class="rvt-tip-label">需要加强</span>' : ''}
-          ${reviewTestPointList(row.weak_points || [],{brief:true})}
+          ${row.score==null?'全部题目暂不计分':reviewTestPointList(row.weak_points || [],{brief:true})}
         </div>
       </div>`).join('')}</div>` : '<p class="rvt-history-empty">完成自测后，这里会记录每次结果。</p>';
     trend.innerHTML = visible.length ? reviewTestTrendSvg(visible) : '<p class="rvt-history-empty">首次自测完成后出现趋势。</p>';
@@ -256,7 +261,21 @@ async function viewReview(){
         <div><h2>知识点熟悉度</h2><div class="rvt-score" data-rvt-score>—</div>
           <p class="rvt-muted" data-rvt-score-note></p>
           <button type="button" class="text-btn" data-rvt-result hidden>查看最近一次批改</button></div>
-        <button class="act" data-rvt-action type="button">开始自测</button>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+          <label class="rvt-muted" for="rvt-limit">题量</label>
+          <select id="rvt-limit" aria-describedby="rvt-scope" style="width:auto;max-width:100%" disabled>
+            <option value="8">8 题</option><option value="12" selected>12 题</option>
+            <option value="20">20 题</option><option value="0">全部可考点</option>
+          </select>
+          <button class="act" data-rvt-action type="button">开始自测</button>
+        </div>
+      </div>
+      <div class="rvt-muted" style="margin-top:12px;font-size:13px" id="rvt-scope" aria-live="polite">
+        <span data-rvt-scope></span>
+        <details data-rvt-summary hidden>
+          <summary style="cursor:pointer;color:var(--accent)">查看选题依据</summary>
+          <div data-rvt-explain></div>
+        </details>
       </div>
       <p class="rvt-status" data-rvt-status aria-live="polite" hidden></p>
       <div class="rvt-history">
@@ -280,6 +299,8 @@ async function viewReview(){
   const root = $('.rvt-workspace',view), picker = $('#rvt-course-picker',root), card = $('.rvt-assessment',root);
   const courseNote = $('[data-rvt-course-note]',root), action = $('[data-rvt-action]',root);
   const resultButton = $('[data-rvt-result]',root);
+  const limitPicker = $('#rvt-limit',root), scopeText = $('[data-rvt-scope]',root);
+  const summary = $('[data-rvt-summary]',root), scopeDetail = $('[data-rvt-explain]',root);
   const clearButton = $('[data-rvt-clear]',root), clearStatus = $('[data-rvt-clear-status]',root);
   const dialog = $('.rvt-dialog',root), statusLine = $('[data-rvt-status]',root);
   const paintHistory = mountReviewTestHistory($('.rvt-history',root), openHistoricalResult);
@@ -290,6 +311,28 @@ async function viewReview(){
   const attempt = ()=>state?.attempt;
   const active = ()=>['generating','grading'].includes(attempt()?.status);
   const draftKey = id=>reviewTestDraftPrefix(subject,course)+id;
+  const inAttempt = ()=>active() || ['ready','grading_failed'].includes(attempt()?.status);
+  function showScope(){
+    const locked=inAttempt(), info=locked ? attempt().scope : state?.scope;
+    const eligible = info?.eligible ?? state?.course.point_count ?? 0;
+    const selected = locked ? (info?.selected ?? attempt().questions.length) :
+      Math.min(eligible,Number(limitPicker.value) || eligible);
+    if (locked && info?.limit!=null) limitPicker.value=String(info.limit);
+    limitPicker.disabled=pending || clearing || locked || !eligible;
+    action.disabled=pending || clearing || active() || (!locked && !eligible);
+    scopeText.textContent=locked && !info?.policy ? '继续之前的答卷，本次题量保持不变。' :
+      eligible ? '本轮 '+selected+' 题 · 可考 '+eligible+' 点'+
+        (info?.quality_skipped?' · 另有 '+info.quality_skipped+' 题未通过质量检查':'')+
+        (info?.classroom?' · 已参考课堂重点':'')+(selected>40?' · 全量自测需要更多时间和模型用量。':'') :
+        state?.course.point_count ? '暂未找到能独立作答的可考点，请补充精讲内容。' : '';
+    const skipped=info?.excluded || {};
+    const reasons=[['navigation','导航与概览'],['background','背景资料'],['case_only','纯案例数据'],['insufficient','缺少文字依据'],['visual','图表缺少独立结论']]
+      .filter(([key])=>skipped[key]).map(([key,label])=>label+' '+skipped[key]+' 项');
+    summary.hidden=!info?.total;
+    scopeDetail.textContent=(reasons.length?'已略过'+reasons.join('、')+'。':'')+
+      '每点一题，例题只考可迁移的方法。抽测优先覆盖核心概念和近期薄弱点，有可靠课堂证据时一并参考。成绩只反映当次题目。';
+  }
+  limitPicker.onchange=()=>{if(state && !inAttempt()) showScope();};
   function checkModal(){
     if (!dialog.open) dialog.showModal();
   }
@@ -311,7 +354,7 @@ async function viewReview(){
   function openQuestions(){
     const test = attempt();
     const saved = {...test.answers,...readDraft(test.id)};
-    showDialog('填空自测','<ol class="rvt-question-list"></ol>',
+    showDialog('填空自测 · '+test.questions.length+' 题','<ol class="rvt-question-list"></ol>',
       '<div><span class="rvt-muted" data-rvt-filled role="status"></span><div class="rvt-error" data-rvt-submit-error role="alert"></div></div><button class="act" type="button" data-rvt-submit>提交批改</button>');
     const list = $('.rvt-question-list',dialog), send = $('[data-rvt-submit]',dialog);
     test.questions.forEach((question,i)=>list.append(reviewTestQuestionInput(question,i,saved[question.id])));
@@ -333,6 +376,31 @@ async function viewReview(){
   }
   function openResult(test){
     showDialog('自测答卷', reviewTestResult(test));
+    const buttons=[...dialog.querySelectorAll('[data-rvt-exclusion]')];
+    buttons.forEach((button,i)=>button.onclick=async()=>{
+      if(!current() || clearing || !course)return;
+      const selected=course, body=$('.rvt-dialog-body',dialog);
+      const keep=body.scrollTop;
+      buttons.forEach(b=>b.disabled=true);
+      try{
+        const {attempt:updated}=await reviewTestRequest('scoring',subject,{
+          course:selected,attempt_id:test.id,question_id:button.dataset.rvtExclusion,excluded:button.dataset.ignore==='yes'
+        },true);
+        if(!current()||course!==selected)return;
+        if(dialog.open && body.isConnected){
+          openResult(updated);
+          $('.rvt-dialog-body',dialog).scrollTop=keep;
+          dialog.querySelectorAll('[data-rvt-exclusion]')[i]?.focus({preventScroll:true});
+        }
+        historyKey='';
+        await refresh();
+      }catch(error){
+        if(body.isConnected){
+          buttons.forEach(b=>b.disabled=false);
+          button.nextElementSibling.textContent=error.message;
+        }
+      }
+    });
   }
   async function openHistoricalResult(id){
     if (!current() || clearing || !id || !course) return;
@@ -368,18 +436,18 @@ async function viewReview(){
     courseNote.textContent = data.course.point_count
       ? `${data.course.point_count} 个知识点`
       : '这份课件尚无可自测的精讲知识点。';
-    $('[data-rvt-score]',root).innerHTML = recent ? `${reviewTestScore(recent.score)}<span>%</span>` : '—';
-    $('[data-rvt-score-note]',root).textContent = recent ? `最近一次 · ${reviewTestTime(recent.completed_at)}` : '完成首次自测后显示分数';
+    $('[data-rvt-score]',root).innerHTML = recent?.score!=null ? `${reviewTestScore(recent.score)}<span>%</span>` : '—';
+    $('[data-rvt-score-note]',root).textContent = recent ? `最近一次${recent.score==null?'未计分':''} · ${reviewTestTime(recent.completed_at)}` : '完成首次自测后显示分数';
     resultButton.hidden = !recent;
     resultButton.dataset.rvtAttempt = recent?.id || '';
-    action.disabled = pending || clearing || !data.course.point_count || active();
+    showScope();
     clearButton.disabled = pending || clearing || active();
     action.textContent = ({generating:'正在生成…',ready:'继续作答',grading:'正在批改…',
       generation_failed:'重新出题',grading_failed:'重试批改'})[test?.status] || '开始自测';
     const messages={generating:'操作台正在为这份课件出题。',grading:'操作台正在批改，成绩会自动出现在这里。',
       generation_failed:'自测题生成失败。',grading_failed:'批改未完成，答案已保存。'};
     setStatus(test?.error || messages[test?.status] || '', Boolean(test?.error));
-    historyKey = history.map(row=>row.id).join(',');
+    historyKey = history.map(row=>[row.id,row.score,row.weak_points?.length].join('/')).join(',');
     if (reset || oldHistoryKey!==historyKey) paintHistory(history,reset);
     if (test?.status==='ready' && openWhenReady){
       openWhenReady=false;
@@ -424,6 +492,7 @@ async function viewReview(){
     const submitView=endpoint==='submit' && dialog.open ? $('.rvt-dialog-body',dialog) : null;
     const stillSubmitting=()=>dialog.open && submitView?.isConnected;
     pending=true;
+    limitPicker.disabled=true;
     action.disabled=true;
     clearButton.disabled=true;
     try {
@@ -439,7 +508,7 @@ async function viewReview(){
     } catch (error){
       if (!valid(version,selected)) return;
       pending=false;
-      action.disabled=false;
+      showScope();
       clearButton.disabled=active();
       setStatus(error.message,true);
       if (stillSubmitting()){
@@ -469,6 +538,7 @@ async function viewReview(){
     ++request;
     clearTimeout(timer);
     picker.disabled=true;
+    limitPicker.disabled=true;
     clearButton.disabled=true;
     action.disabled=true;
     setClearStatus(`正在清除《${title}》的自测数据…`);
@@ -491,7 +561,7 @@ async function viewReview(){
         clearing=false;
         picker.disabled=!courses.length;
         clearButton.disabled=!state || active();
-        action.disabled=active() || !state?.course.point_count;
+        showScope();
       }
     }
   };
@@ -499,6 +569,9 @@ async function viewReview(){
   picker.onchange=()=>{
     if(dialog.open) dialog.close();
     course=picker.value;
+    limitPicker.value='12';
+    limitPicker.disabled=true;
+    summary.open=false;
     selectPracticeCourse(course);
     state=null;
     clearButton.disabled=true;
@@ -515,7 +588,7 @@ async function viewReview(){
     if (test?.status==='ready') return openQuestions();
     if (test?.status==='grading_failed') return submit(test.id,test.answers || readDraft(test.id));
     openWhenReady=true;
-    void write('start');
+    void write('start',{limit:Number(limitPicker.value)});
   };
   resultButton.onclick=()=>openHistoricalResult(resultButton.dataset.rvtAttempt);
   root.addEventListener('click',async event=>{

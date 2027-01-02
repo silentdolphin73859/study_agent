@@ -44,11 +44,21 @@ if ($targets.Count -eq 0) {
 
 $results = @()
 $script:apps = @{}
+$script:securityBefore = @{}
+$script:preexisting = @{}
 
 function Get-OfficeApp($progId) {
     if (-not $script:apps.ContainsKey($progId)) {
+        # PowerPoint may reuse the session in which the user is reading a deck.
+        $script:preexisting[$progId] = $false
+        if ($progId -eq 'PowerPoint.Application') {
+            $script:preexisting[$progId] = [bool](Get-Process -Name POWERPNT -ErrorAction SilentlyContinue)
+        }
         $script:apps[$progId] = New-Object -ComObject $progId
+        $script:securityBefore[$progId] = $script:apps[$progId].AutomationSecurity
     }
+    # Open study material as data only. Do not enable document macros.
+    $script:apps[$progId].AutomationSecurity = 3
     return $script:apps[$progId]
 }
 
@@ -77,8 +87,8 @@ try {
                 # PowerPoint refuses Visible=$false, and Visible must be an
                 # MsoTriState integer. WithWindow on Open keeps it out of sight.
                 $pres = $app.Presentations.Open($f.FullName, $MsoTrue, 0, 0)
-                $pres.SaveAs($dest, $cfg.Fmt)
-                $pres.Close()
+                try { $pres.SaveAs($dest, $cfg.Fmt) }
+                finally { $pres.Close() }
             }
             elseif ($cfg.App -eq 'Word.Application') {
                 $app.Visible = $false
@@ -111,7 +121,13 @@ try {
 }
 finally {
     foreach ($k in $script:apps.Keys) {
-        try { $script:apps[$k].Quit() } catch { }
+        try { $script:apps[$k].AutomationSecurity = $script:securityBefore[$k] } catch { }
+        try {
+            if (-not $script:preexisting[$k] -and
+                ($k -ne 'PowerPoint.Application' -or $script:apps[$k].Presentations.Count -eq 0)) {
+                $script:apps[$k].Quit()
+            }
+        } catch { }
         try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($script:apps[$k]) | Out-Null } catch { }
     }
 }

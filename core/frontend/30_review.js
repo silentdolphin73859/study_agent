@@ -154,13 +154,14 @@ function noteKpNamesFromTree(tree){
 
 let NOTES_PAGE_SUBJECT = '';
 async function viewNotes(){
+  const pageActive = activeView.bind(null,'notes',navigationEpoch);
   if (!SUBJ.loaded) await subjLoad();
   const pageSubject = SUBJ.loaded ? SUBJ.cur : '';
   const [{notes}, docsRes] = await Promise.all([
     api('/api/notes'),
     api('/api/docs').catch(() => ({documents: []})),
   ]);
-  if (!pageSubject || SUBJ.cur !== pageSubject) return;
+  if (!pageActive() || !pageSubject || SUBJ.cur !== pageSubject) return;
   const docs = (docsRes && docsRes.documents) || [];
   const docTitle = {};
   docs.forEach(d => { docTitle[String(d.id)] = d.title || ('doc#' + d.id); });
@@ -188,7 +189,7 @@ async function viewNotes(){
       Object.assign(kpNames, noteKpNamesFromTree(mm.tree || []));
     } catch(e){ /* 名字拿不到不影响按 kp_id 分组 */ }
   }));
-  if (SUBJ.cur !== pageSubject) return;
+  if (!pageActive() || SUBJ.cur !== pageSubject) return;
   NOTES_PAGE_SUBJECT = pageSubject;
   const docIds = [...byDoc.keys()].sort((a, b) => (a ? (b ? a - b : -1) : 1));
   const groupsHtml = docIds.map(did => {

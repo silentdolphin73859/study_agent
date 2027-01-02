@@ -276,6 +276,11 @@ def resolve_citation_pages(conn: sqlite3.Connection, doc_id, start, end, numberi
                 pages = [{"label": page, "page": page} for page in range(first, last + 1)]
             else:
                 if not pdf.get_page_labels():
+                    from . import textbook_headers
+                    pages = textbook_headers.resolve(conn,info,path,pdf.page_count,first,last)
+                    if pages:
+                        return {"title":info.get("title") or path.stem,
+                                "pages":pages, "evidence":"page_headers"}
                     raise TeachError("该教材 PDF 没有印刷页码标签，无法定位所引页。", 404)
                 pages = []
                 for label in range(first, last + 1):

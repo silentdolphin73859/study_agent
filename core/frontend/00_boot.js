@@ -114,7 +114,14 @@ function renderFirstrun(){
 }
 
 let CURRENT = 'overview';
+// A name alone cannot distinguish overview -> console -> overview, including
+// subject switches. Discard stale success, error and scroll-restoration work.
+let navigationEpoch = 0;
+function activeView(name, epoch){
+  return CURRENT === name && navigationEpoch === epoch;
+}
 async function go(name){
+  const epoch = ++navigationEpoch;
   // task-36：页签保持修复。
   // 离开：保存滚动位置；若弹窗还开着，先抓 DOM+参数快照再隐藏（不丢状态）。
   if (CURRENT && CURRENT !== name){
@@ -144,19 +151,23 @@ async function go(name){
       $('#view').innerHTML = '<div class="card"><h2>'+esc(VIEWS[name].label)+'</h2><p>在线示例不接收私人资料或密钥。请下载本机版使用 AI 功能。</p><button class="act" onclick="guideStart(\'sample\')">体验示例课 →</button></div>';
     } else await VIEWS[name].render();
   }
-  catch(e){ $('#view').innerHTML = `<div class="empty">出错：${esc(e.message)}</div>`; }
-  if (CURRENT !== name) return;
+  catch(e){
+    if (!activeView(name,epoch)) return;
+    $('#view').innerHTML = `<div class="empty">出错：${esc(e.message)}</div>`;
+  }
+  if (!activeView(name,epoch)) return;
   // 恢复期压住"滚动即关"（滚动位置重试会触发 window.scroll）。
   UI_PERSIST.holdUntil = Math.max(UI_PERSIST.holdUntil || 0, Date.now() + 2000);
   uiRestoreScroll();
   await uiRestorePopup();
-  if (CURRENT === name) guideViewReady();
+  if (!activeView(name,epoch)) return;
+  guideViewReady();
   // 切页后恢复进度条：入库可能跑十几分钟，用户中途刷新或切走再回来，
   // 不该失去"它还在跑"的反馈（后端状态还在，问一句就知道）。
   if (!_progTimer) {
     try {
       const p = await api('/api/ingest/progress');
-      if (p && p.active) { renderProgress(p); watchProgress(); }
+      if (p && p.active && !_progTimer && activeView(name,epoch)) { renderProgress(p); watchProgress(); }
     } catch(e){}
   }
 }

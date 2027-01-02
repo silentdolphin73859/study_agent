@@ -5,7 +5,7 @@ import hashlib
 import json
 import threading
 
-from . import agent_bridge, chat, config, kp_build, prompt_settings
+from . import agent_bridge, chat, config, kp_build, prompt_settings, relay, relay_http
 from .pipeline_runtime import context as runtime_context
 
 _LOCK = threading.Lock()
@@ -52,6 +52,10 @@ def _settings(ctx):
 def settings_info(ctx=None):
     ctx = ctx or runtime_context.make_context("knowledge_links")
     settings = _settings(ctx)
+    # Pin this confirmation to both the chosen model and the opt-in relay
+    # revision. Never use an official credential against a relay endpoint.
+    if getattr(ctx,"relay_revision",""):
+        settings["relay_revision"] = ctx.relay_revision
     prompt_revision = prompt_settings.revision("knowledge_links", "")
     if prompt_revision:
         settings["prompt_revision"] = prompt_revision
@@ -59,7 +63,7 @@ def settings_info(ctx=None):
                                .encode("utf-8")).hexdigest()
     return {"model": settings["model"], "thinking": settings["thinking"],
             "reasoning_effort": settings["effort"], "max_tokens": settings["max_tokens"],
-            "signature": signature}
+            "signature": signature, "relay": bool(settings.get("relay_revision"))}
 
 
 def _input_material(point):
@@ -69,7 +73,8 @@ def _input_material(point):
         if text and len(text) >= 30 and not item.get("sparse"):
             parts.append({"page": str(item.get("page") or ""),
                           "chunk_id": int(item.get("chunk_id") or 0),
-                          "kind": "机器识图描述" if item.get("image_description") else "课件文字",
+                          "kind": "机器识图描述" if item.get("image_description") else (
+                              "教材文字" if item.get("source_type")=="textbook" else "课件文字"),
                           "text": text})
     return parts[:2]
 
@@ -117,14 +122,19 @@ def analyze(data, payload, *, run_context=None):
     material = {"source": {"name": source["name"], "material": source_material},
                 "target": {"name": target["name"], "material": target_material}}
     prompt = json.dumps(material, ensure_ascii=False)
-    with agent_bridge.pipeline_scope("knowledge_links"):
-        response = chat.chat_once(
-            [{"role": "system", "content": prompt_settings.get("knowledge_links", _SYSTEM)}, {"role": "user", "content": prompt}],
-            model=ctx.model, max_tokens=int(ctx.max_tokens or 0),
-            thinking=bool(ctx.thinking), reasoning_effort=ctx.reasoning_effort,
-            api_base=ctx.api_base, api_key=config.pipeline_key("kp") or None,
-            response_format={"type": "json_object"},
-            timeout=300, run_context=ctx if runtime_context.runtime_enabled() else None)
+    messages = [{"role": "system", "content": prompt_settings.get("knowledge_links", _SYSTEM)},
+                {"role": "user", "content": prompt}]
+    if getattr(ctx, "relay_revision", ""):
+        profile = relay.for_request("knowledge_links", ctx)
+        response = relay_http.complete(profile, messages, 300, cap=int(ctx.max_tokens or 0))
+    else:
+        with agent_bridge.pipeline_scope("knowledge_links"):
+            response = chat.chat_once(
+                messages, model=ctx.model, max_tokens=int(ctx.max_tokens or 0),
+                thinking=bool(ctx.thinking), reasoning_effort=ctx.reasoning_effort,
+                api_base=ctx.api_base, api_key=config.pipeline_key("kp") or None,
+                response_format={"type": "json_object"},
+                timeout=300, run_context=ctx if runtime_context.runtime_enabled() else None)
     usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
     if str(response.get("finish_reason") or "") == "length":
         return {"ok": True, "related": False, "reason": "模型输出被截断，本次没有自动重试。",

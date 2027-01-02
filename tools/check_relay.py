@@ -139,7 +139,25 @@ def exercise(station):
         rejected(lambda: relay.apply("test", dict(retained, base=base+"/another")), "地址已更换")
         rejected(lambda: relay.apply("save", profile), "已更新")
         assert n == len(station.records)
+        from core import knowledge_links_ai as ai
+        assert not relay.active("knowledge_links")
+        retained=relay.apply("save",dict(retained,scopes=[*relay.DEFAULT_SCOPES,"knowledge_links"]))["relay"]
+        link_ctx=make_context("knowledge_links",subject="demo")
+        info=ai.settings_info(link_ctx)
+        assert info["relay"] and info["model"]=="test-model" and "secret" not in str(info)
+        sample=dict(name="A",version="1",kp_id="k1",doc_id=1,
+                    evidence=[dict(excerpt="课本里可供本地核对的基本原理。"*3,source_type="textbook")])
+        target=dict(sample,doc_id=2,name="B",kp_id="k2")
+        pair=dict(source=sample,direct=[target])
+        choice=dict(confirmed=True,target_doc_id=2,target_kp_id="k2",source_version="1",target_version="1",
+                    settings_signature=info["signature"])
+        with patch.object(chat,"chat_once",side_effect=AssertionError("direct link request")):
+            assert ai._input_material(sample)[0]["kind"]=="教材文字"
+            assert not ai.analyze(pair,choice,run_context=link_ctx)["related"]
+        assert len(station.records)==n+1
         saved = relay.apply("save", dict(retained, scopes=["preview"]))["relay"]
+        rejected(lambda:ai.analyze(pair,choice,run_context=link_ctx),"已更改")
+        assert not relay.active("knowledge_links")
         assert not relay.active("chat") and study_console.runtime_key() == "private-official-secret"
         rejected(lambda: relay.for_request("preview", ctx), "已更改")
         disabled = relay.apply("disable", saved)["relay"]

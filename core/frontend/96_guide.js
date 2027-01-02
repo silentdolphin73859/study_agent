@@ -1,26 +1,29 @@
 // One registry drives search, task sequences, page navigation and in-page help.
 // A step may reveal a panel or fill a draft; it never submits, confirms or deletes.
-const GUIDE_PAGES = {home:'学科',find:'搜索',settings:'设置',bank:'资料 · 题库',reader:'精讲窗口',
+const GUIDE_PAGES = {home:'学科',find:'搜索',settings:'设置',bank:'资料 · 题库',classroom:'资料 · 课堂录音',reader:'精讲窗口',
   ...Object.fromEntries(Object.entries(VIEWS).map(([k,v])=>[k,v.label]))};
 const guideStep = (page, target, title, text, options={})=>({page,target,title,text,
   ...(page==='reader'?{link:'lecture',need:'需要先为当前学科生成课件精讲。'}:{}), ...options});
 const guideCommand = (title,text,sample)=>guideStep('console','#console-input',title,text,{sample});
 const GUIDE_STEPS = {
-  demoBook:guideStep('preview','.pv-main h3 | .pv-main h2','先看一道生活里的题','小讲堂有 8 排座位，第一排 12 座，往后每排多 3 座。先猜一猜全场能坐多少人，再点左侧小节读预习。整条体验路线无需密钥。',{fallback:'.pv-top',need:'请先选择示例教材，打开第 1 章预习。'}),
+  demoBook:guideStep('preview','.pv-main [data-pvact="sec"] | .pv-main h3 | .pv-main h2','先看一道生活里的题','小讲堂有 8 排座位，第一排 12 座，往后每排多 3 座。先猜一猜全场能坐多少人，再点“从第一节开始”读预习。整条体验路线无需密钥。',{fallback:'.pv-top',need:'请先选择示例教材，打开第 1 章预习。'}),
   demoText:guideStep('kps','#bookkp-next | [data-book-window]','读一段教材精讲','这一章有 3 个知识点。试试“先回忆，再看答案”，再对照下方的教材原页。以后可以从教材预习的“查看教材总结”重新打开。',{fallback:'#book-kp-panel',need:'未找到示例教材总结。'}),
   demoSlide:guideStep('reader','#mmkp-next | #coach-point-title','逐页看座位怎样增加','看图中每一排的座位数。点“下一知识点”看第 8 排为什么只加 7 次，再往后读倒序配对和记忆清单。'),
   demoSource:guideStep('reader','#mmkp-body .coach-book-page-link | #mmkp-body .coach-slide-link','把结论和原页对照','点击讲解中的教材页码，对照定义与例子。关掉原页后回到这里。点“课件第几页”也能在讲义内往返。'),
   demoFocus:guideStep('reader','#coach-exam-reading','从一道题看一类考法','看看哪些题要算最后一排，哪些题要合计全场。考点聚焦汇总了本章 12 道示例题，可以据此挑选接下来的练习。',{fallback:'#coach-exam-btn'}),
   demoTerms:guideStep('kps','#term-box .coach-side-item','回顾 5 个双语名词','先读公差的定义，再比较通项公式与前 n 项和。点释义下方的出处可核对教材。',{fallback:'#term-unfold',need:'选择等差数列，展开名词解释。'}),
   demoBank:guideStep('bank','#qb-type-grid','看看 6 种题型','每种题型各有两道。点“计算题”，展开小讲堂那道题，查看原文答案。还可以按考点筛选或查看分布。',{fallback:'#qb-chapter'}),
-  demoTry:guideStep('review','[data-rvp-question] [data-rvp-check]','亲手做一道','在题库练习中选题型或考点。先作答，再点“核对答案”。上方的 AI 自测是另一个功能，这里直接使用已有题目。',{fallback:'#rvt-course-picker',need:'选择等差数列示例课件后，再到下方练习。'}),
+  demoTry:guideStep('review','[data-rvp-question] .rvp-response | [data-rvp-question] [data-rvp-check]','亲手做一道','在题库练习中选题型或考点。先作答，再点“核对答案”。上方的 AI 自测是另一个功能，这里直接使用已有题目。',{fallback:'#rvt-course-picker',need:'选择等差数列示例课件后，再到下方练习。'}),
   demoNote:guideStep('notes','#nt-groups .nt-kp[open] [data-note] | #nt-groups .nt-kp | #nt-groups .nt-grp','把易错点留给下次','打开“为什么少走一步”这篇示例笔记。以后读精讲时，点“记入笔记”就能在对应知识点下记下自己的理解。',{fallback:'#nt-q',reveal:'#nt-groups .nt-kp'}),
   demoEnd:guideStep('home','#subj-btn','开始自己的第一门课','点右上角的学科名，新建一个空白学科，让自己的资料和示例分开。再从使用指南的“快速上手”开始，按步骤配置和添加教材。'),
   subject:guideStep('home','#subj-btn','选好学科','点右上角的学科名，新建、重命名或切换学科。教材、讲义和题库按学科分开，先确认这里显示的是你要学的那一门。'),
   key:guideStep('settings','#setting-CONSOLE_API_KEY','连接 AI','在操作台参数里填写 API 密钥并保存。已经配置好时可直接进入下一步。',{tab:'console'}),
   text:guideStep('docs','#dz','上传教材','分类已选“教材”。把教材文件拖进框里，或点“选择文件”。等上传完成，再到文件列表把教材按章入库。',{folder:'教材'}),
   chapters:guideStep('docs','[data-coach-book][data-force="false"] | [data-coach-book]','按章入库','在对应教材行点“按章入库”。等入库完成，到教材预习检查目录。若按钮显示“重新按章入库”，已经处理过，不必重复点击。',{fallback:'#raw-delete-all | #dz',need:'请先在本机文件列表中添加教材。',link:'text'}),
-  slides:guideStep('docs','#dz','添加课件','把 PPT、PPTX 或 PDF 拖进“课件”文件夹。文件名里写清章号和标题，操作台就更容易找到和教材对应的原件。无需另做入库。',{folder:'课件'}),
+  slides:guideStep('docs','#dz','添加课件','把 PPT、PPTX 或 PDF 拖进“课件”文件夹。文件名里写清章号和标题，方便与教材对应。无需另做入库。有获得许可的课堂录音时，也可以选中对应课件后做本地匹配。',{folder:'课件'}),
+  sound:guideStep('classroom','#cl-progress [data-cl-op="install"] | #cl-file','准备课堂录音','如有安装按钮，首次使用先联网安装语音组件。选择课件库里含可读文字的原件。只有获准处理的录音才可导入。'),
+  listen:guideStep('classroom','#cl-select','在本机匹配课件','拖入一段录音，或点击选择。每次处理一个文件，最多 256 MB、3 小时。未找到可靠对应时，不会据此猜测老师强调了哪些页。'),
+  emphasis:guideStep('classroom','#cl-results .cl-record | #cl-results','核对后再启用','展开课件页，选原录音试听。点“这段不算”可排除误配。核对后点“启用课堂权重”，后续自测、精讲和考点聚焦才会参考这份记录。可随时停用。'),
   exams:guideStep('docs','#im-sub','归档考试资料','习题集、真题、笔记等放入“考试资料”或其子分类。选好再拖入下方区域。摘题可以直接读取这些原件。',{folder:'考试资料'}),
   files:guideStep('docs','#raw-delete-all','管理本机原件','在本机文件列表查看分类和状态。点每行的“⋯”重命名或删除原文件，也可以勾选后批量操作。删除原件和移除入库记录是两种不同的操作。',{fallback:'#dz',need:'添加文件后会在这里列出原件。',link:'text'}),
   indexed:guideStep('docs','#docs-indexed h2','检查入库结果','在“已入库资料”核对资料、状态和时间。行末菜单可修改标题、重命名文件或移除资料。移除索引前仔细查看关联内容，保留原件不代表保留衍生内容。',{fallback:'#docs-tabs'}),
@@ -42,28 +45,28 @@ const GUIDE_STEPS = {
   bank:guideStep('bank','#qb-chapter','定位章节和题型','先选资料来源，再选教材章节。试试只看某一本习题集，也可以选择全部资料做跨来源复习。'),
   types:guideStep('bank','#qb-type-grid .qb-type | #qb-type-grid','按题型分组','点击选择题、填空题、名词解释、简答题、论述题或计算题，查看各组数量。没有题目时，换一章或回操作台摘题。',{fallback:'#qb-chapter',link:'extract'}),
   answer:guideStep('bank','.qbank-item summary','核对原题和答案','点题干展开详情，再展开答案，点击出处核对原页。章节不对时，选择“移到章节”并保存。',{fallback:'#qb-type-grid | #qb-chapter',need:'当前范围没有题目。可以换章节或题型，也可以去摘题。',link:'extract'}),
-  move:guideStep('bank','.qbank-item[open] [data-qb-assign]','纠正章节归属','已展开一道题。用“移到章节”选择合适的教材章节，再点“保存章节”。不确定归属时可选“待归章”。',{fallback:'#qb-chapter',need:'需要先选有题目的章节。',link:'extract',reveal:'.qbank-item'}),
-  tags:guideStep('bank','#qb-tag-build','研判本章考点','选定章节后，点“研判本章考点”前往操作台，核对章节再发送。查看结果时要区分原文答案、AI 拟答和逐题的考法标签。',{fallback:'#qb-chapter',need:'请先选有题目的章节。',link:'extract'}),
+  move:guideStep('bank','.qbank-item[open] > .row:has([data-qb-assign])','纠正章节归属','已展开一道题。用“移到章节”选择合适的教材章节，再点“保存章节”。不确定归属时可选“待归章”。',{fallback:'#qb-chapter',need:'需要先选有题目的章节。',link:'extract',reveal:'.qbank-item'}),
+  tags:guideStep('bank','#qb-tag-build','研判整章考点','选定章节后点“研判整章考点”。本章涉及的全部资料和题型都在范围内，当前筛选只影响浏览。到操作台核对草稿再发送。',{fallback:'#qb-chapter',need:'请先选有题目的章节。',link:'extract'}),
   filter:guideStep('bank','#qb-tag-filter summary','筛选与统计','在“考点筛选”勾选一个或多个标签，结合题型缩小范围。“考点分布”列出本章高频考法；取消筛选可恢复列表。',{fallback:'#qb-chapter',need:'选有题目的章节后可查看考点工具。',link:'extract',reveal:'#qb-tag-filter'}),
   lock:guideStep('bank','.qbank-item[open] .qb-exam-chip','修改并锁定考点','点题目上的考点标签，修改后勾选“人工锁定”并保存，避免重跑时被覆盖。也可以对待确认的题目单独处理。',{fallback:'#qb-chapter',need:'当前没有可编辑的题目标签。',link:'tags',reveal:'.qbank-item'}),
   focus:guideCommand('生成考点聚焦','这一步把逐题信息汇总成整章的备考建议。等完成后，到对应的课件精讲里点“考点聚焦”。','请根据第 1 章题库完成考点聚焦，结合教材说明常见考法、易错点和复习优先级，写入该章课件精讲。'),
-  cleanup:guideStep('bank','#qb-management summary','区分两种清除操作','这里的清除范围是当前学科，不是选中的单章。清除考点会保留题目和答案；清除摘题数据会一并移除答案和考点。只体验指南时不用点清除。',{reveal:'#qb-management'}),
+  cleanup:guideStep('bank','#qb-management summary','区分两种清除操作','“清除本学科全部考点标签”会清除锁定标签，保留题目与答案。“清除本学科全部摘题”还会移除题目和答案。体验指南时不要确认清除。',{reveal:'#qb-management'}),
   preview:guideStep('preview','.pv-top','选教材做预习','从已入库的教材进入目录。在章名旁生成单章预习，或用“批量预习”一次选择多章。不必等课件精讲生成。'),
   section:guideStep('preview','.pv-chap-head','按小节推进','展开章名，点“查看预习”选小节。先读这一节要解决的问题，再看核心概念和容易混淆的地方。已有教材总结时也可以在此打开。',{fallback:'.pv-top',need:'先选择已分章的教材。',link:'text'}),
   batch:guideStep('preview','.pv-tools button[onclick^="textbookBatchChoose"]','批量预习多章','勾选需要的章节，点击“估算并继续”检查预计费用后再决定是否开始。只想复习某章时，直接使用章目录里的“查看预习”。',{fallback:'.pv-top',need:'先准备按章入库的教材。',link:'text'}),
   previewManage:guideStep('preview','.pv-tools button[onclick^="chapterQuestionsManage"]','整理本章回忆题','选择对应章节，再点“管理本章题目”，按组核对需要移除的题目。这里管理的是预习回忆题，与资料里的摘题题库分开。',{fallback:'.pv-top',need:'先打开一本已入库的教材。',link:'text'}),
-  recall:guideStep('preview','.pv-main h3 | .pv-main h2 | .pv-side-h','回忆和核对出处','先合上正文试着回忆，再展开提示和出处，核对教材原页。如果已经生成教材总结，点章旁的“查看教材总结”可以逐点回顾与自评。',{fallback:'.pv-top',need:'选教材并打开有预习内容的一章。',link:'text'}),
+  recall:guideStep('preview','.pv-main details:has(> .pv-qa) > summary | .pv-main details:has(> .pv-srcs) > summary | .pv-main .pv-sec-head h3','回忆和核对出处','先自己回答“试着回忆”里的问题，再展开答案和出处。已有教材总结时也可从章节目录进入“查看教材总结”。',{fallback:'.pv-side-h | .pv-top',need:'选教材并打开有预习内容的一章。',link:'text'}),
   search:guideStep('find','#q','搜索本地资料','在顶栏输入关键词并回车。点命中结果的上下文，查看原文和相邻片段。用结果页的“返回”回到原页签。'),
   scope:guideStep('assistant','#chat-scope','限定问答范围','选择一本教材或一份讲义可以缩小查找范围，选“全部资料”则能跨资料对照。没有资料时，先上传教材并按章入库。'),
   chat:guideStep('assistant','#chatq:not(:disabled)','带着问题阅读','输入具体问题，可以让助手对比两种说法并引用证据，再围绕回答继续追问。需要重新开始时用“清空对话”。',{fallback:'#chat-key-warning | #chatq',need:'问答暂不可用。请检查模型密钥和当前资料。',link:'key'}),
-  evidence:guideStep('assistant','#thread .cite | #thread .msg | #chat-scope','从回答回到原文','查看回答中的引用标记和出处，打开证据核对上下文。若出处来自课件精讲，可以沿链接回到对应知识点。'),
+  evidence:guideStep('assistant','#thread .cite','从回答回到原文','查看回答中的引用标记和出处，打开证据核对上下文。若出处来自课件精讲，可以沿链接回到对应知识点。',{fallback:'#chat-key-warning | #chatq | #chat-scope',need:'当前对话还没有可点的资料引用。先就已入库材料提出具体问题，收到带引用的回答后再查看出处。',link:'chat'}),
   notes:guideStep('notes','#nt-q','检索学习笔记','用关键词查找笔记，按课件或知识点展开分组。还没有笔记时，从精讲窗口的“记入笔记”开始。',{fallback:'#nt-go-kps | #view h2',link:'note'}),
   source:guideStep('notes','#nt-groups .nt-kp | #nt-groups .nt-grp','找回记录时的上下文','打开一条笔记，核对记录时间和来源。已绑定知识点的笔记可以从详情回跳到当时的讲义。',{fallback:'#nt-q | #nt-go-kps | #view h2',need:'当前没有可打开的笔记。',link:'note'}),
   course:guideStep('review','#rvt-course-picker:not(:disabled)','选择复习课件','选一份课件精讲。熟悉度、历史答卷和下方题库练习跟着课件切换，先核对课件名再开始。',{fallback:'#rvt-course-picker',need:'请先准备一份课件精讲。',link:'lecture'}),
-  quiz:guideStep('review','[data-rvt-action]:not(:disabled)','开始填空自测','点“开始自测”，在答题窗口逐空填写后提交。批改会指出薄弱知识点并给出熟悉度。系统会在下次出题时参考这些薄弱点。',{fallback:'[data-rvt-action] | #rvt-course-picker',need:'还不能开始？检查课件选择及正在进行的任务。',link:'lecture'}),
-  timeline:guideStep('review','.rvt-history-head','重看历史答卷','时间轴与曲线同步显示最近几次成绩，拖动可回看更早的记录。悬停看薄弱点，点击日期重看原题、你的答案、正确答案和批改。',{fallback:'#rvt-course-picker',need:'选择课件精讲并完成一次自测后，才会出现成绩。',link:'lecture'}),
+  quiz:guideStep('review','[data-rvt-action]:not(:disabled)','开始填空自测','先选题量，也可以“查看选题依据”。点“开始自测”，逐空填写后提交。批改会给出熟悉度，下次出题时会参考薄弱点。',{fallback:'[data-rvt-action] | #rvt-course-picker',need:'还不能开始？检查课件选择及正在进行的任务。',link:'lecture'}),
+  timeline:guideStep('review','.rvt-history-head','重看历史答卷','时间轴与曲线同步显示最近几次成绩，拖动可回看更早的记录。悬停看薄弱点，点击日期重看原题、你的答案、正确答案和批改。对有歧义的题可选“题意有疑问，暂不计分”，随时可以恢复计分。',{fallback:'#rvt-course-picker',need:'选择课件精讲并完成一次自测后，才会出现成绩。',link:'lecture'}),
   wrong:guideStep('mistakes','[data-mk-selftest] h2','回到薄弱知识点','按课件展开自测错题，比较你写的答案和正确答案。点“查看原答卷”找回整次测试，或点知识点回精讲补漏。'),
-  practice:guideStep('review','[data-rvp-type]','按题型和考点练习','在题库练习里选择题型。有标签时还可限定考点。先自行作答，再核对答案，点上一题或下一题切换。',{fallback:'#rvp-title | #rvt-course-picker',need:'需要选好课件，并且对应章节的题库中有题。',link:'extract'}),
+  practice:guideStep('review','[data-rvp-type]','按题型和考点练习','选题型，有标签时还可限定考点。可用“只看需再练”重练。切换页签会保留本轮进度，刷新前请先核对。点“清除本轮暂存”可重新开始。',{fallback:'#rvp-title | #rvt-course-picker',need:'需要选好课件，并且对应章节的题库中有题。',link:'extract'}),
   evaluate:guideStep('review','[data-rvp-check]','核对答案与自评','作答后点“核对答案”，对照原文或拟答，再标记“答对了”或“需要再练”。没有参考答案时只能记录作答。题目下方可查原始出处。',{fallback:'#rvp-title | #rvt-course-picker',need:'当前课件暂没有可作答的练习题。',link:'extract'}),
   workbook:guideStep('mistakes','[data-mk-book] h2','管理错题本','在错题本查看状态与错因，整理已经解决的条目。这里的列表与上面的自测错题分开，批量删除前核对所选范围。'),
   reset:guideStep('review','[data-rvt-clear]','清除本课件自测记录','先核对选中的课件。这项操作只清除该课件的自测数据，包含历史和对应的自测错题。需要保留成绩时不要确认。'),
@@ -76,7 +79,7 @@ const GUIDE_STEPS = {
   calendar:guideStep('overview','#overview-timetable [data-start]','在课表检查安排','确认安排后，自习直接出现在课程表上。按日期切周，检查是否冲突；课表变动后可“调整自习”重新安排，也可以移除自习。',{fallback:'#overview-timetable h2'}),
   mobileExport:guideStep('overview','#mobile-export','带到手机复习','点击“导出到 UniSchedule”，填入手机课表中的课程名。筛选并选择内容，生成预览后下载 ZIP 或 JSON，传到手机导入。个人笔记和问答默认不选。'),
   share:guideStep('overview','#share-export','选择分享范围','点“导出分享包”，可以选整门学科、指定资料或单项内容。只想发一道题或一节知识点时，展开资料并勾选对应条目即可。'),
-  package:guideStep('overview','#share-export','核对打包清单','在导出窗口按名称筛选，检查已选资料、子内容和笔记。按需要勾选原文件和已有页图，确认清单后导出 ZIP。',{exportPanel:true}),
+  package:guideStep('overview','#share-export','核对打包清单','按名称筛选，核对已选资料、子内容和笔记。仅选子内容时不会附带整份原件。需要附件时从“只分享原文件”单独勾选，确认后导出 ZIP。',{exportPanel:true}),
   receive:guideStep('overview','#share-drop','接收分享包','先确认目标学科，把 ZIP 拖到这里或选择文件。预览清单，决定合并缺失、跳过已存在或覆盖匹配内容。导入后查看归位、跳过、待归类和失败明细。'),
   appearance:guideStep('settings','.page-appearance-range | #settings-pane h3','设置字体与公式大小','选择字体，分别调整文字和 LaTeX 公式大小。用牛顿第二定律和麦克斯韦方程组预览行内公式与方程组的比例。',{tab:'appearance'}),
   size:guideStep('settings','#kp-size-width','调整知识点窗口','用宽度和高度滑块调整阅读窗口占网页的比例。预览即时变化，设置会保存在当前浏览器，也可以恢复默认大小。',{tab:'appearance'}),
@@ -89,6 +92,7 @@ const GUIDE_ROUTES = {
   sample:['示例课','用等差数列体验完整学习流程','demoBook demoText demoSlide demoSource demoFocus demoTerms demoBank demoTry demoNote demoEnd'],
   quick:['快速上手','从建好学科到第一次自测','subject key text chapters slides lecture map read course quiz'],
   library:['学科与资料','按正确顺序准备三类资料','subject text chapters slides exams files indexed'],
+  recording:['课堂录音','本地匹配讲授片段，核对后再参考课堂重点','sound listen emphasis'],
   console:['操作台','从一句指令到查看任务结果','ask attach dialogue tasks tools'],
   lecture:['课件精讲','生成讲义，逐页阅读并查证','lecture map read cite insight note related'],
   terms:['名词与考点','把术语和考点带回讲义','terms glossary focus insight'],
@@ -152,7 +156,13 @@ function startUserGuide(){
 }
 $('#guide-btn').onclick=startUserGuide;
 $('#gh-find').oninput=()=>guideDirectory(guideDefault());
-guideHub.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Enter'&&e.target.id==='gh-find') $('#gh-steps [data-gh-step]')?.click();});
+guideHub.addEventListener('keydown',e=>{
+  e.stopPropagation();
+  if(e.key!=='Enter'||e.target.id!=='gh-find'||e.isComposing||e.keyCode===229)return;
+  // Closing the dialog restores focus to the launcher. Do not activate it again.
+  e.preventDefault();
+  $('#gh-steps [data-gh-step]')?.click();
+});
 guideHub.onclick=e=>{
   const b=e.target.closest('button');
   if(e.target===guideHub||b?.hasAttribute('data-gh-close'))return guideHub.close();
@@ -175,7 +185,7 @@ function guideCurrent(){return guideIds(GUIDE.route)[GUIDE.index];}
 function guidePage(){
   if(settingsDialog.open)return 'settings';
   if(guideVisible('#coach-point-title'))return 'reader';
-  return CURRENT==='docs' && DOCS_TAB==='bank'?'bank':CURRENT;
+  return CURRENT==='docs' && ['bank','classroom'].includes(DOCS_TAB)?DOCS_TAB:CURRENT;
 }
 function guideExit(done=false){
   GUIDE.token++;GUIDE.active=false;GUIDE.routing=false;GUIDE.target=null;
@@ -205,10 +215,10 @@ async function guideNavigate(s,token,demo){
   }else{
     document.body.append(guideLayer);
     if(['home','find'].includes(s.page))return true;
-    const view=s.page==='bank'?'docs':s.page==='reader'?'kps':s.page;
+    const view=['bank','classroom'].includes(s.page)?'docs':s.page==='reader'?'kps':s.page;
     let change= CURRENT!==view || Boolean($('#view > .card > h2')?.textContent.startsWith('检索「'));
     if(view==='docs'){
-      const tab=s.page==='bank'?'bank':'main';
+      const tab=s.page==='docs'?'main':s.page;
       change ||= DOCS_TAB!==tab || !$('#docs-tabs'); DOCS_TAB=tab;
     }
     if(BOOKPOP.open)bookWindowClose();
@@ -219,7 +229,7 @@ async function guideNavigate(s,token,demo){
       MINDMAP.mode='courseware';change=true;
     }
     if(demo && view==='preview'){
-      PV.docId=demo.book; PV.sel={ch:1,sec:null}; PV.open[1]=true; change=true;
+      PV.docId=demo.book; PV.sel={ch:1,sec:null}; PV.open[1]=true; PV.mobile=true; change=true;
     }
     if(demo && s.page==='bank'){
       Object.assign(Q_BANK_VIEW,{source:'',chapter:demo.chapter,tags:[],kind:null});
@@ -230,6 +240,19 @@ async function guideNavigate(s,token,demo){
     }
     if(change)await go(view);
     if(token!==GUIDE.token || CURRENT!==view)return false;
+    if(view==='preview' && s===GUIDE_STEPS.section && PV.mobile){
+      PV.mobile=false;pvRender();
+    }
+    if(view==='preview' && s===GUIDE_STEPS.recall && PV.sel.ch){
+      const art=PV.arts[pvKeyOf(PV.sel.ch)];
+      if(art?.sections?.length){
+        if(!art.sections[PV.sel.sec]){
+          const first=art.sections.findIndex(section=>section.self_check?.length);
+          PV.sel.sec=first<0?0:first;
+        }
+        PV.mobile=true;pvRender();
+      }
+    }
     if(s.folder){
       const select=$('#im-sub');
       if(select && !select.disabled && [...select.options].some(o=>o.value===s.folder)){

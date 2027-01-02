@@ -79,7 +79,9 @@
 """
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 
 from . import chunk as _chunk
@@ -654,9 +656,103 @@ def _remap_chapters(res: Chapters, spans: list[tuple[int, int]],
                     f"归入「{fm.name}」，不计入任何章")
 
 
+def _single_excerpt(book_title: str, texts) -> tuple[int, str] | None:
+    """Accept an explicit chapter excerpt only when its body supports the title.
+
+    Do not lower the minimum chapter count for ordinary books. A title alone,
+    a table of contents, a passing reference, or mixed chapters are insufficient.
+    """
+    # A PDF without title metadata often uses an unnumbered file stem as its
+    # root. Only the opening text may supply the chapter number and name.
+    # Explicitly conflicting metadata still rules out an ambiguous match.
+    title = _CHAPTER_LINE.fullmatch(str(book_title or "").strip())
+    first = []
+    number = body = 0
+    headers = []
+    for text in texts:
+        for line in str(text or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            match = _CHAPTER_LINE.fullmatch(line)
+            if not first:
+                if not match:
+                    return None
+                number = _cn_to_int(match[1])
+                if (not 1 <= number <= 500 or
+                        not match[1].isdigit() and match[1] != _int_to_cn(number)):
+                    return None
+            if len(first) < 10:
+                first.append(line)
+            if re.fullmatch(r"目\s*录|contents", line, re.I):
+                return None
+            if match:
+                if _cn_to_int(match[1]) != number:
+                    return None
+                headers.append(_norm_name(_clean_chapter_name(match[2])))
+            elif len(line) >= 20:
+                body += len(line)
+    if not first or body < 60:
+        return None
+    name = _chapter_name_multiline(first, 0)
+    if not 2 <= len(name) <= 60 or re.search(r"[>。！？；!?;…]|目录|编写|编委|参见|详见", name):
+        return None
+    normalized = _norm_name(name)
+    if title and (_cn_to_int(title[1]) != number
+                  or not title[1].isdigit() and title[1] != _int_to_cn(number)
+                  or _norm_name(_clean_chapter_name(title[2])) != normalized):
+        return None
+    # A lone PPT badge, exercise heading or closing summary does not establish
+    # the start of an unnumbered file. Require an opening learning objective.
+    objective = any(re.match(r"^(?:本章)?学习(?:目标|要求|目的)", line)
+                    for line in first[1:1 + ANCHOR_WINDOW])
+    if not title and (not objective or normalized not in headers[1:]
+                      or any(h and h != normalized for h in headers[1:])):
+        return None
+    if not (objective or _anchor_after(first, 0) or headers.count(normalized) >= 2):
+        return None
+    return number, name
+
+
+def _legacy_excerpt_path(conn, doc_id, heading):
+    """Recover an old, root-only textbook heading without changing stored rows."""
+    if ">" in heading:
+        return None
+    try:
+        doc = conn.execute("SELECT role,extra FROM documents WHERE id=?", (doc_id,)).fetchone()
+        if not doc or doc[0] != "textbook":
+            return None
+        meta = json.loads(doc[1] or "{}")
+        if (not isinstance(meta, dict) or meta.get("chunk_scheme") != "textbook-v1"
+                or meta.get("missing_chapters") or meta.get("missing_pages")):
+            return None
+        if conn.execute("SELECT 1 FROM chunks WHERE doc_id=? AND trim(coalesce(heading_path,''))<>? LIMIT 1",
+                        (doc_id, heading)).fetchone():
+            return None
+        texts = (row[0] for row in conn.execute(
+            "SELECT text FROM chunks WHERE doc_id=? ORDER BY ord,id", (doc_id,)))
+        hit = _single_excerpt(heading, texts)
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return f"{DEFAULT_BOOK_TITLE} > 第{hit[0]}章 {hit[1]}" if hit else None
+
+
+def indexed_rows(conn, doc_id, cursor):
+    """Yield a consistent chapter path for either tuple or named SQLite cursors."""
+    col = next(i for i, field in enumerate(cursor.description) if field[0] == "heading_path")
+    for i, row in enumerate(cursor):
+        if i == 0:
+            path = _legacy_excerpt_path(conn, doc_id, str(row[col] or "").strip())
+        if not path:
+            yield row
+        else:
+            values = (*row[:col], path, *row[col + 1:])
+            yield sqlite3.Row(cursor, values) if isinstance(row, sqlite3.Row) else values
+
+
 def detect_chapters(blocks: list[Block], *,
                     book_title: str = "",
-                    min_chapters: int = 3) -> Chapters:
+                    min_chapters: int = 3, allow_excerpt: bool = True) -> Chapters:
     """认出 `blocks` 里的每一章（对外契约不变，核心见 `_detect_chapters_on`）。
 
     **卡 C-0090 补的形态适配**：传进来的若是**逐行块**（扫描教材 OCR 之后一个块
@@ -666,6 +762,12 @@ def detect_chapters(blocks: list[Block], *,
     view, spans, merged = _paragraph_view(blocks)
     res = _detect_chapters_on(view, book_title=book_title,
                               min_chapters=min_chapters)
+    if res.fallback and allow_excerpt and min_chapters == 3:
+        hit = _single_excerpt(book_title, (block.text for block in view))
+        if hit:
+            chapter = Chapter(hit[0], hit[1], 0, len(view),
+                              page_start=_page_start(view[0].ref()), page_end=_page_end(view[-1].ref()))
+            res = Chapters(items=[chapter], book_title=DEFAULT_BOOK_TITLE)
     if merged:
         _remap_chapters(res, spans, blocks)
     return res

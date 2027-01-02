@@ -58,7 +58,8 @@ def scout(path, version, db_path):
         roles = index.candidates(number, title, (min(scoped), max(scoped)))
         question_pages = sorted(page for page, kinds in roles.items() if "questions" in kinds)
         answer_pages = sorted(page for page, kinds in roles.items() if "answers" in kinds
-                              and index.headings.get(page, (None,))[0] == number)
+                              and (number in (index.answer_chapters or {}).get(page, ())
+                                   or index.headings.get(page, (None,))[0] == number))
         if question_pages:
             chapters.append({"number": number, "title": title, "questions": question_pages,
                              "answers": answer_pages, "sections": []})

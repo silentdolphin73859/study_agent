@@ -1,10 +1,43 @@
 """Prepare and save missing reference answers before the chapter exam analysis."""
 
+import re
+import unicodedata
+
 from . import config, db, relay, prompt_settings, question_bank, question_exam_tags as tags
 
-VERSION = "coach-exam-answers-v1"
-TAG_VERSION = "coach-exam-tags-v1"
+VERSION = "coach-exam-answers-v2"
+TAG_VERSION = "coach-exam-tags-v2"
 TAG_BATCH = 15
+
+
+# A stage is not a scratchpad. Only complete study material can replace the
+# current chapter. Restrict the patterns to workflow language, not e.g. 受体占位.
+_DRAFT = re.compile(
+    r"^(?:此处|临时|仅供|以下为|先|第\d+节)?(?:占位(?:草稿|内容|文本|符|测试|已撤销|待补|用)|"
+    r"测试占位|替换测试|临时草稿|待汇总|待撰写|待生成|暂未填写|稍后补充|"
+    r"待补(?:全|充|写)|空白草稿|见(?:后续|下一条)(?:回复|消息)|placeholder|tbd|todo)"
+    r"|^(?:占位|草稿|测试|test|draft)\d*$", re.I)
+
+
+def verify_section(section):
+    refs = section.get("refs") if isinstance(section, dict) else None
+    if not isinstance(refs, list) or not refs or not all(isinstance(r,dict) and r for r in refs):
+        raise ValueError("请先读取对应页，再提交有真实依据的完整考点。")
+    def compact(v):
+        if not isinstance(v,str):
+            return ""
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC",v))
+    title, body = compact(section.get("title")), compact(section.get("body"))
+    if (not title or len(body)<8 or title == body or _DRAFT.search(title) or _DRAFT.search(body)):
+        raise ValueError("仅接收可直接阅读的考点成稿。请用 coach_stage 提交考法、原题依据和辨析要点，"
+                         "不要提交占位符、测试或待汇总的草稿。未通过的条目未写入。")
+
+
+def verify_sections(sections):
+    if not sections:
+        raise ValueError("请先提交本章的考点成稿，现有聚焦不会被覆盖。")
+    for section in sections:
+        verify_section(section)
 
 
 class Preparation:
@@ -21,6 +54,10 @@ class Preparation:
         self.attempted = {}
         self.listed = {}
         self.untaggable = {}
+        # Row aliases live only for this preparation. A re-sort or a new batch
+        # must not give the same alias to a different question.
+        self.tag_codes = {}
+        self.tag_ids = {}
 
     def _state(self, conn):
         items = question_bank.exam_items(conn, self.chapter)
@@ -82,6 +119,7 @@ class Preparation:
                         answer = reply.get("answer")
                         if not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 700 or not confidence:
                             raise ValueError("拟答应为 1–700 字，置信度应大于 0 且不超过 1。")
+                        tags._check_choice_answer(item, answer)
                         changed |= tags.import_reference(conn, ident, item, {
                             "answer": answer, "confidence": confidence, "model": self.model,
                             "prompt_version": self.revision,
@@ -116,25 +154,42 @@ class Preparation:
                     pending[ident] = item
         return pending, existing
 
+    def _unread(self, items):
+        # Check the current content rather than assuming a previous set of
+        # labels proves this worker has read every question in this run.
+        return [i for i, item in enumerate(items)
+                if self.listed.get(item["id"]) != tags._signature(item)]
+
     def list_questions(self, conn, offset):
         items, unavailable, references = self.ready_items(conn)
         pending, existing = self._tag_state(conn, items)
         page = items[offset:offset + TAG_BATCH]
         self.listed.update({item["id"]: tags._signature(item) for item in page})
+        for item in page:
+            ident = item["id"]
+            if ident not in self.tag_codes:
+                code = f"@T{len(self.tag_codes)+1}"
+                self.tag_codes[ident] = code
+                self.tag_ids[code] = ident
+        unread = self._unread(items)
         return {"total": len(items), "next": offset + TAG_BATCH if offset + TAG_BATCH < len(items) else None,
+                "unread": len(unread), "next_unread_offset": unread[0] if unread else None,
                 "tag_labels": sorted(set(existing.values())), "remaining_tags": len(pending),
                 "items": [{**{field: item.get(field) for field in (
                     "id", "title", "type", "stem", "number", "options", "answer", "analysis", "coach_refs", "refs",
                     "coach_answer_refs", "answer_refs")},
                     "has_source_answer": tags.has_source_answer(item), "exam_reference_answer": references.get(item["id"]),
+                    **({"source_alerts":item["source_alerts"]} if item.get("source_alerts") else {}),
+                    "printed_section":item.get("printed_section") or (item.get("coach_answer_check") or {}).get("section"),
                     "exam_answer_unavailable": unavailable.get(item["id"]),
+                    "tag_id": self.tag_codes[item["id"]],
                     "exam_tag": existing.get(item["id"]), "needs_exam_tag": item["id"] in pending,
                     "exam_tag_unavailable": self.untaggable.get(item["id"], (None, ""))[1]} for item in page]}
 
     def save_tags(self, conn, replies):
         if not isinstance(replies, list) or not 1 <= len(replies) <= TAG_BATCH:
             raise ValueError(f"每批提交 1–{TAG_BATCH} 道题的考点标签。")
-        accepted, rejected, untaggable = [], [], {}
+        accepted, rejected, untaggable, skipped = [], [], {}, 0
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             items, _, _ = self.ready_items(conn)
@@ -143,12 +198,14 @@ class Preparation:
             for index, reply in enumerate(replies, 1):
                 try:
                     ident = reply.get("id") if isinstance(reply, dict) else None
+                    if isinstance(ident,str) and ident not in self.listed:
+                        ident = self.tag_ids.get(ident)
                     if not isinstance(ident, str) or ident not in self.listed:
-                        raise ValueError("请使用已读取的原题 id。")
+                        raise ValueError("请使用本任务已读取题目的 tag_id 或原题 id，不可用印刷题号。")
                     if ident in accepted:
                         raise ValueError("本批中该题已处理。")
                     if ident in existing or (ident in self.untaggable and ident not in pending):
-                        accepted.append(ident)
+                        skipped += 1
                         continue
                     item = pending.get(ident)
                     if item is None or tags._signature(item) != self.listed[ident]:
@@ -171,11 +228,24 @@ class Preparation:
             if changed:
                 db.bump_data_revision(conn)
         self.untaggable.update(untaggable)
-        return {"accepted": len(accepted), "rejected": rejected,
-                "remaining": len(set(pending) - set(accepted))}
+        remaining = [k for k in pending if k not in accepted]
+        # Return only items actually read in this task. A number can be shared
+        # by different sections of a workbook, so never rely on it as a key.
+        repair = [{"tag_id": self.tag_codes[k], "number":pending[k].get("number"),
+                   "stem_start":str(pending[k].get("stem") or "")[:36]}
+                  for k in remaining if k in self.tag_codes and
+                  self.listed.get(k)==tags._signature(pending[k])][:TAG_BATCH] if rejected or skipped else []
+        return {"accepted": len(accepted), "rejected": rejected, "skipped":skipped,
+                "remaining": len(remaining), "pending_read":repair}
 
     def verify_tag_coverage(self, conn):
         items, _, _ = self.ready_items(conn)
+        if not items:
+            raise ValueError("本章已没有原题，现有考点聚焦保留。")
+        unread = self._unread(items)
+        if unread:
+            raise ValueError(f"本轮还有 {len(unread)} 道原题未读或已变化。请用 coach_list_questions "
+                             f"从 offset={unread[0]} 继续读至 unread=0，沿用已有标签，再核对成稿。")
         pending, _ = self._tag_state(conn, items)
         if pending:
             raise ValueError(f"还有 {len(pending)} 道原题待标注考点，请调用 coach_save_exam_tags 补齐。")

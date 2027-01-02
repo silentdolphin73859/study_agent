@@ -1,7 +1,7 @@
 // 中转站的草稿只存留在本次设置窗口，后端从不回传已保存的密钥。
 function renderRelaySettings(view,pane){
   const saved=view.relay, draft=view.relayDraft ??= {...saved,key:''};
-  const scopes=[['console','操作台与自测'],['chat','问答'],['preview','教材预习']];
+  const scopes=[['console','操作台与自测'],['chat','问答'],['preview','教材预习'],['knowledge_links','跨课件知识联系']];
   const names=scopes.filter(([k])=>saved.scopes.includes(k)).map(([,name])=>name);
   pane.innerHTML=`
     <div class="relay-heading">

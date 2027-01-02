@@ -82,11 +82,20 @@ const COACH_RESULTS = {lecture:'课件精讲', terms:'重点名词', exam:'考�
 let COACH_PREFILL = '';
 const COACH_MAP = {chapter:'', documentId:0};
 
-async function coachGo(kind, chapter){
+async function coachGo(kind, chapter, scope={}){
+  const origin=SUBJ.cur, tab=CURRENT;
   const data = await api('/api/study-coach/options');
+  if (origin!==SUBJ.cur || tab!==CURRENT) return;
   const title = data.chapters.find(row=>row.key===chapter)?.label;
   const actions = {lecture:'精讲课件',questions:'摘取原题和答案',exam:'聚焦考点',selftest:'生成章节自测',terms:'整理重点名词'};
   COACH_PREFILL = title ? `请为${title}${actions[kind]}` : `我想${actions[kind]}。`;
+  if (kind==='questions'){
+    if (scope.file) COACH_PREFILL+='。只处理资料「'+scope.file+'」';
+    COACH_PREFILL+='。请完整提取题目与原书答案，逐题匹配并核对跨页内容；已收录的题目只补缺。';
+  } else if (kind==='exam') {
+    COACH_PREFILL+='。按整章题库核对所有题型和资料来源，保留人工锁定，不要改写已有原文答案。';
+    if(scope.browse)COACH_PREFILL+='我浏览时的筛选（'+scope.browse+'）仅供定位，不限制整章研判。';
+  }
   go('console');
 }
 
@@ -115,8 +124,13 @@ function mountCoachMapList(lectures){
         <span class="mm-tree-toggle-icon" aria-hidden="true">⌄</span><span>展开导图</span>
       </button>
     </div>
+    <div id="coach-find-links" role="status" style="margin:8px 0" hidden>
+      <strong>知识联系</strong><span>请选择下方的知识点，查看它与其他课件的联系。</span>
+      <button type="button" class="text-btn" id="coach-link-cancel">退出选择</button>
+    </div>
     <div id="coach-map-tree"></div>`;
   const selector = $('#mm-doc',box), tree = $('#coach-map-tree',box), toggle = $('#coach-map-toggle',box);
+  $('#coach-link-cancel',box).onclick=()=>{ $('#coach-find-links',box).hidden=true; };
   selector.value = lectures.find(item=>item.document_id===pendingDoc)?.chapter
     || lectures.find(item=>item.chapter===COACH_MAP.chapter)?.chapter || lectures[0].chapter;
   selector.onchange = () => {
@@ -152,9 +166,18 @@ async function mountCoachMap(tree,toggle,lecture,isSelected){
     }
     const indices = sections.map((_,i)=>i);
     tree.innerHTML = `<div class="coach-course-tree"><ul>${coachLectureToc(sections,indices,lecture.title)}</ul></div>`;
-    tree.querySelectorAll('[data-coach-section]').forEach(button=>button.onclick=()=>{
+    const choose = $('#coach-find-links');
+    tree.querySelectorAll('[data-coach-section]').forEach(button=>button.onclick=async()=>{
       const section = sections[Number(button.dataset.coachSection)];
-      openCoachReader(lecture.chapter,'lecture',section.point_id).catch(error=>toast(error.message));
+      const showLinks = choose && !choose.hidden;
+      try {
+        await openCoachReader(lecture.chapter,'lecture',section.point_id,lecture.document_id,true);
+        if (showLinks && tree.isConnected && isSelected() && evPopEl().dataset.kp===section.point_id &&
+            Number(MMPOP.docId)===Number(lecture.document_id)){
+          choose.hidden=true;
+          $('#mmkp-links-btn')?.click();
+        }
+      } catch(error){toast(error.message);}
     });
     const branches = [...tree.querySelectorAll('details')];
     if (!branches.length) tree.hidden = true;
@@ -168,6 +191,7 @@ async function mountCoachMap(tree,toggle,lecture,isSelected){
     };
     toggle.disabled = false;
     sync();
+    if (choose && !choose.hidden && toggle.getAttribute('aria-expanded')!=='true') toggle.click();
   } catch(error){
     if (tree.isConnected && isSelected()) tree.textContent = '精讲读取失败：' + error.message;
   }
@@ -256,9 +280,15 @@ function coachSourceMarkup(refs, showPages=false){
     const label = ref.label || (ref.kind==='pdf' ? 'PDF 第 ' : '位置 ') + from + (to>from?'–'+to:'');
     const chunk = ref.chunk_ids?.[0];
     if (chunk) return `<button type="button" class="text-btn" data-coach-chunk="${Number(chunk)}">${esc(ref.name+' · '+label)}</button>`;
+    const unavailable = coachSourceUnavailable(ref);
+    if (unavailable) return `<span class="small muted" title="${esc(unavailable.hint)}">${esc(ref.name+' · '+label+'（'+unavailable.label+'）')}</span>`;
     if (['pdf','pptx'].includes(ref.kind) && ref.file && typeof ref.version==='string'){
       const link = page => coachPageUrl(ref, page);
-      const caption = `<a href="${esc(link(from))}" target="_blank" rel="noopener">${esc(ref.name+' · '+label)}</a>`;
+      const pageCount = to - from + 1;
+      const direct = (page, text) => `<a href="${esc(link(page))}" target="_blank" rel="noopener" title="${esc(ref.name)} · 第 ${page} 页（新窗口）">${esc(text)}</a>`;
+      const caption = pageCount > 1 && pageCount <= 40 ?
+        `<span class="coach-page-links">${esc(ref.name)} · ${ref.kind==='pdf'?'PDF':'课件'} ${Array.from({length:pageCount},(_,i)=>direct(from+i,'第 '+(from+i)+' 页')).join('、')}</span>` :
+        direct(from,ref.name+' · '+label);
       if (showPages) return Array.from({length:to-from+1},(_,i)=>`<figure class="qb-source-crop">
         <img loading="lazy" src="${esc(link(from+i))}" alt="${esc(ref.name)} 第 ${from+i} 页">
         <figcaption>${ref.figure_kind==='table'?'原表 · ':ref.figure_kind==='image'?'原图 · ':''}${esc(ref.name)} · 第 ${from+i} 页</figcaption></figure>`).join('');
@@ -269,7 +299,7 @@ function coachSourceMarkup(refs, showPages=false){
 }
 
 function coachPageUrl(ref, page, preview=false){
-  return '/api/study-coach/page?' + new URLSearchParams({subject:SUBJ.cur, file:ref.file, page, version:ref.version,
+  return '/api/study-coach/page?' + new URLSearchParams({subject:SUBJ.cur, file:ref.file, page, version:ref.version, view:'2',
     ...(ref.crop ? {crop:JSON.stringify(ref.crop)} : {}), ...(preview ? {preview:'1'} : {})});
 }
 
@@ -280,11 +310,13 @@ function bindCoachSources(host){
 
 let coachReaderRequest = 0;
 
-async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
+async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false,fromLinks=[],restoreLink=null){
   const request = ++coachReaderRequest;
   const subject = SUBJ.cur, view = CURRENT;
+  const origin = (fromLinks.length || restoreLink) ? document.getElementById('mmkp-links') : null;
   const data = await api('/api/study-coach/library?' + new URLSearchParams(documentId ? {doc_id:documentId} : {chapter}));
   if (request !== coachReaderRequest || subject !== SUBJ.cur || view !== CURRENT) return;
+  if (origin && (!origin.isConnected || !evPopEl().dataset.kp)) return;
   const output = data.outputs.find(item=>item.kind===kind);
   if (!output) return toast('本章还没有这类成果。');
   const sections=[...output.sections];
@@ -295,7 +327,7 @@ async function openCoachReader(chapter,kind,start=0,documentId=0,exact=false){
     }
     if (exact && !sections.some(section=>section.point_id===start))
       return toast('这条出处对应的讲义节已更新，请重新提问获取新的引用。');
-    return mountCoachLecture(output, sections, start);
+    return mountCoachLecture(output, sections, start, fromLinks, restoreLink);
   }
   if (!sections.length) return toast('本章还没有可以阅读的内容。');
   evPopClose();
@@ -400,7 +432,9 @@ function coachLectureToc(sections, indices, title){
     }
     const section = sections[node.index];
     const title = section.title.replace(/\s*[（(](?:课件)?原页\s*\d+[）)]\s*$/, '');
-    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${coachInline(title)}${section.slide
+    const prefix = title.match(/^\s*(?:课件\s*)?第\s*(\d{1,5})\s*页/);
+    const showNumber = section.slide && (!prefix || Number(prefix[1])!==section.slide.start);
+    return `<li><button type="button" class="mms-node mms-kp" data-coach-section="${node.index}">${coachInline(title)}${showNumber
       ? `<span class="mms-pg">第 ${esc(section.slide.start)} 页</span>` : ''}</button></li>`;
   }).join('');
   return render(root.children);
@@ -467,7 +501,65 @@ function coachLecturePages(section){
   return [...pages.values()];
 }
 
-function mountCoachLecture(output, sections, start){
+// Navigation stays inside the centre reader. Never truncate evidence to shorten a section.
+function coachExamNavigation(body, initial, onSelect){
+  const sections = Array.from(body.querySelectorAll('#coach-exam-reading > .coach-exam-section'));
+  if (sections.length < 2) return null;
+  const bar = document.createElement('div');
+  bar.className = 'coach-exam-nav';
+  bar.setAttribute('role','navigation');
+  bar.setAttribute('aria-label','考点分节');
+  bar.innerHTML = '<span class="exam-seq"></span><select id="coach-exam-jump" aria-label="跳到考点"></select>'+
+    '<button type="button" class="ghost" id="coach-exam-prev" aria-label="上一节考点" title="上一节考点">‹</button>'+
+    '<button type="button" class="ghost" id="coach-exam-next" aria-label="下一节考点" title="下一节考点">›</button>';
+  const selector=bar.querySelector('select'), prev=bar.querySelector('#coach-exam-prev'), next=bar.querySelector('#coach-exam-next');
+  const sequence=bar.querySelector('.exam-seq');
+  sections.forEach((node,i)=>{
+    const h = node.querySelector('h3').cloneNode(true);
+    h.querySelectorAll('.katex-mathml').forEach(el=>el.remove());
+    selector.add(new Option((i+1)+'　'+h.textContent.trim(),String(i)));
+  });
+  body.prepend(bar);
+  let current = -1, frame = 0;
+  function show(i){
+    if(i === current) return;
+    current=i;
+    selector.selectedIndex=i;
+    selector.title=selector.options[i].textContent;
+    sequence.textContent=(i+1)+' / '+sections.length;
+    prev.disabled=i===0;
+    next.disabled=i===sections.length-1;
+    onSelect(i);
+  }
+  function jump(i){
+    if (!sections[i]) return;
+    body.scrollTop += sections[i].getBoundingClientRect().top-bar.getBoundingClientRect().bottom-8;
+    show(i);
+  }
+  function monitor(){
+    if(frame) return;
+    frame=requestAnimationFrame(()=>{
+      frame=0;
+      if(!bar.isConnected) return;
+      const at=bar.getBoundingClientRect().bottom+16;
+      let i=0;
+      while(i<sections.length-1 && sections[i+1].getBoundingClientRect().top<=at) i++;
+      if(body.scrollTop>0 && body.scrollTop+body.clientHeight>=body.scrollHeight-2) i=sections.length-1;
+      show(i);
+    });
+  }
+  selector.onchange=()=>jump(selector.selectedIndex);
+  prev.onclick=()=>jump(current-1);
+  next.onclick=()=>jump(current+1);
+  jump(Math.max(0,initial));
+  body.addEventListener('scroll',monitor,{passive:true});
+  return ()=>{
+    body.removeEventListener('scroll',monitor);
+    if (frame) cancelAnimationFrame(frame);
+  };
+}
+
+function mountCoachLecture(output, sections, start, fromLinks=[], restoreLink=null){
   const restoring = UI_PERSIST.restoring;
   const pageConvention=coachTextbookPageConvention(sections);
   if (!restoring) evPopClose();
@@ -482,6 +574,7 @@ function mountCoachLecture(output, sections, start){
   const selectedPages = new Map();
   let showSlide = true;
   let readingExam = false;
+  let clearExamNav = null, lastExam = -1, returnPosition = null;
   let lectureScroll = 0;
   const chosen = sections[wanted]?.section_kind;
   if (chosen === 'terms' || (!indices.length && !examIndices.length)) popup.classList.add('mm-teach-open');
@@ -537,7 +630,13 @@ function mountCoachLecture(output, sections, start){
   }
   back.onclick=()=>{
     const previous=trail.pop();
-    if (!previous) return;
+    if (!previous) {
+      const from = fromLinks.at(-1);
+      if (from && from.subject===SUBJ.cur)
+        openCoachReader('', 'lecture', from.kp, from.doc, true, fromLinks.slice(0,-1), from)
+          .catch(error=>toast(error.message));
+      return;
+    }
     showSlide=previous.open;
     paint(previous.pos);
     const extra=body.querySelector('.coach-extra');
@@ -583,6 +682,9 @@ function mountCoachLecture(output, sections, start){
     panel?.scrollIntoView({block:'nearest'});
   }
   function paint(pos, exam=false){
+    returnPosition?.abort();
+    clearExamNav?.();
+    clearExamNav=null;
     readingExam = exam;
     if (!exam) index = pos;
     const section = sections[pos];
@@ -592,8 +694,11 @@ function mountCoachLecture(output, sections, start){
     get('#coach-order').textContent = seq >= 0 ? `${seq+1} / ${indices.length}` : '';
     get('#coach-point-title').innerHTML = exam ? '考点聚焦' : coachInline(section?.title || '本章精讲');
     const previous=sections[trail.at(-1)?.pos];
-    back.hidden=!previous;
+    const from = fromLinks.at(-1);
+    back.hidden=!(previous || from);
+    back.title=!previous && from ? from.title : '';
     back.textContent=previous?.slide ? `↩ 返回第 ${previous.slide.start} 页` : '↩ 返回记忆清单';
+    if (!previous && from) back.textContent='↩ 返回来源课件' + (from.page ? '第 '+from.page+' 页' : '');
     get('#coach-lecture-footer').hidden = exam || !section;
     examBtn.textContent = exam ? '返回精讲' : '考点聚焦';
     popup.dataset.kp = section?.point_id || '';
@@ -622,11 +727,9 @@ function mountCoachLecture(output, sections, start){
         </div>`;
       }).join('')}</article>` : '<p class="small muted">本章还没有考点聚焦。</p>';
       body.scrollTop = 0;
-      if (pos !== examIndices[0]){
-        get('#coach-exam-section-' + pos)?.scrollIntoView({block:'start'});
-      }
       bindCoachSources(body);
       coachLinkTextbookPages(body,output.chapter,pageConvention);
+      clearExamNav = coachExamNavigation(body, examIndices.indexOf(pos), i=>{lastExam=examIndices[i];});
       return;
     }
     if (!section){
@@ -656,7 +759,13 @@ function mountCoachLecture(output, sections, start){
     get('#mmkp-links-btn').textContent = '知识联系';
     get('#mmkp-note').onclick = ()=>notePanel(mmNoteEdit,point);
     get('#mmkp-notes').onclick = ()=>notePanel(mmNoteList,point);
+    get('#mmkp-links').coachPath = fromLinks;
     get('#mmkp-links-btn').onclick = ()=>mmLinksToggle(point);
+    if (restoreLink && restoreLink.kp===point.kp_id && restoreLink.doc===point.doc_id) {
+      const saved=restoreLink;
+      restoreLink=null;
+      void mmLinksToggle(point, saved);
+    }
     get('#mmkp-search').onclick = ()=>{evPopClose();doSearch(section.title).catch(error=>toast(error.message));};
     get('#coach-export-point').onclick = ()=>coachExportPoint(section,output,point.pages_label);
     const slide = get('#coach-point-slide');
@@ -705,9 +814,27 @@ function mountCoachLecture(output, sections, start){
     if (readingExam){
       paint(index);
       body.scrollTop = lectureScroll;
+      // The page preview is replaced by a full-size link asynchronously.
+      // Restore once the height is final, unless the user has already moved.
+      const image = get('#coach-slide-preview img');
+      if (image && lectureScroll>0){
+        const controller = returnPosition = new AbortController();
+        const opts = {once:true, signal:controller.signal};
+        for (const event of ['wheel','touchstart','pointerdown','keydown'])
+          body.addEventListener(event,()=>controller.abort(),{...opts,capture:true,passive:true});
+        // A cached image can be "complete" before the load handler has
+        // replaced the placeholder. Wait for layout and scroll anchoring.
+        const align=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          if (!controller.signal.aborted && body.contains(image)) body.scrollTop=lectureScroll;
+          controller.abort();
+        }));
+        image.addEventListener('load',align,opts);
+        image.addEventListener('error',()=>controller.abort(),opts);
+        if(image.closest('a')) align();
+      }
     } else {
       lectureScroll = body.scrollTop;
-      paint(examIndices[0] ?? -1, true);
+      paint(lastExam>=0 ? lastExam : (examIndices[0] ?? -1), true);
     }
   };
   showSide('mm-teach-open',popup.classList.contains('mm-teach-open'));
@@ -720,23 +847,50 @@ function mountCoachLecture(output, sections, start){
   mmKpScrollGuard(popup);
 }
 
+function coachSourceUnavailable(ref){
+  switch(ref?.reader_source){
+    case 'missing':return {label:'缺少原件',hint:'精讲正文仍可阅读。请在「总览 → 分享包」导入含同版本原件的分享包，再重新打开讲义。'};
+    case 'changed':return {label:'原件版本已变化',hint:'为避免显示错误页面，请补入同版本原件或用新版课件重新生成精讲。'};
+    case 'unsupported':return {label:'暂不支持原页预览',hint:'请在「资料」中查阅原文件。'};
+    default:return null;
+  }
+}
+
 function coachShowSlide(ref, host){
   if (!host || host.childElementCount) return;
+  const unavailable = coachSourceUnavailable(ref);
+  if (unavailable){
+    host.innerHTML = `<p class="small muted" role="status"><strong>${esc(unavailable.label)}</strong>　${esc(unavailable.hint)}</p>`;
+    return;
+  }
   const original = coachPageUrl(ref,ref.start);
   const preview = coachPageUrl(ref,ref.start,true);
-  host.innerHTML = `<p class="small muted" role="status">正在加载原页…</p>
-    <a href="${esc(original)}" target="_blank" rel="noopener" title="查看原尺寸">
-      <img class="kpslideimg" decoding="async" fetchpriority="high" alt="${esc(ref.name)} 第 ${esc(ref.start)} 页"></a>`;
-  const img = $('img',host), message = $('[role=status]',host);
-  img.onload = ()=>{message.hidden=true;};
-  img.onerror = ()=>{
-    img.classList.add('coach-image-error');
-    message.textContent='这页预览暂时读不到。';
-    const link = $('a',host);
-    link.classList.add('text-btn');
-    link.textContent='查看原图';
-  };
-  img.src = preview;
+  function render(full){
+    host.innerHTML = `<p class="small muted" role="status">${full?'正在加载原图…':'正在加载原页…'}</p>
+      <img class="kpslideimg" decoding="async" fetchpriority="high" alt="${esc(ref.name)} 第 ${esc(ref.start)} 页">`;
+    const img = $('img',host), message = $('[role=status]',host);
+    img.onload = ()=>{
+      if (!host.contains(img)) return;
+      message.hidden=true;
+      const link=document.createElement('a');
+      link.href=original;link.target='_blank';link.rel='noopener';link.title='查看原尺寸';
+      img.replaceWith(link);link.append(img);
+    };
+    img.onerror = ()=>{
+      if (!host.contains(img)) return;
+      img.remove();
+      message.textContent=full?'原图暂时无法加载。请检查原件，重新打开精讲或重试预览。':'原页预览加载失败，可重试或在此查看原图。';
+      const action=(label,fullSize)=>{
+        const button=document.createElement('button');
+        button.type='button';button.className='text-btn';button.textContent=label;
+        button.onclick=()=>render(fullSize);host.append(button);
+      };
+      action('重试预览',false);
+      if (!full) action('查看原图',true);
+    };
+    img.src = full ? original : preview;
+  }
+  render(false);
 }
 
 function coachExportPoint(section, output, source){
